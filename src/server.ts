@@ -11,6 +11,7 @@ import { makeSchema } from "postgraphile";
 import { env, validateEnv } from "./lib/config/env";
 import graphilePreset from "./lib/config/graphile.config";
 import { createContext } from "./lib/graphql/context";
+import queryLimitsPlugin from "./lib/graphql/plugins/queryLimits.plugin";
 
 // Build the GraphQL schema database-first from Postgres at boot (custom plans
 // in BeaconPlugin close over runtime singletons, so makeSchema, not export)
@@ -133,6 +134,7 @@ const app = new Elysia()
         // Disable GraphQL introspection in production
         isProd && useDisableIntrospection(),
         // Grafast execution for the Postgraphile-built schema
+        queryLimitsPlugin,
         useGrafast(),
       ],
     }),
