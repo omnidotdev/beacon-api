@@ -20,6 +20,9 @@
     "prepare": "husky",
     "knip": "knip-bun"
   },
+  "overrides": {
+    "graphql-yoga": "^5.24.6"
+  },
   "dependencies": {
     "@elysiajs/cors": "^1.4.1",
     "@elysiajs/graphql-yoga": "^1.4.0",
