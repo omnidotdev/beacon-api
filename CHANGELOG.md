@@ -1,5 +1,11 @@
 # @omnidotdev/beacon-api
 
+## 0.2.1
+
+### Patch Changes
+
+- [#16](https://github.com/omnidotdev/beacon-api/pull/16) [`cd27015`](https://github.com/omnidotdev/beacon-api/commit/cd2701523e5049e1b17a9d6d159943ab84f7c96a) Thanks [@coopbri](https://github.com/coopbri)! - Security: dependency update. The GraphQL server now runs GraphQL Yoga 5, the version the API is built and tested against, instead of an older copy with an unpatched dependency advisory. Errors for malformed or invalid GraphQL requests now include an error code (`extensions.code`)
+
 ## 0.2.0
 
 ### Minor Changes
