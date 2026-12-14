@@ -12,6 +12,7 @@ import { env, validateEnv } from "./lib/config/env";
 import graphilePreset from "./lib/config/graphile.config";
 import { createContext } from "./lib/graphql/context";
 import queryLimitsPlugin from "./lib/graphql/plugins/queryLimits.plugin";
+import { safeYogaLogger } from "./lib/graphql/safeYogaLogger";
 
 // Build the GraphQL schema database-first from Postgres at boot (custom plans
 // in BeaconPlugin close over runtime singletons, so makeSchema, not export)
@@ -130,6 +131,9 @@ const app = new Elysia()
       context: ({ request }: { request: Request }) => createContext(request),
       graphiql: !isProd,
       landingPage: false,
+      // Logs what it masks by its safe summary, never a failed query's
+      // parameters (see safeYogaLogger.ts)
+      logging: safeYogaLogger,
       plugins: [
         // Disable GraphQL introspection in production
         isProd && useDisableIntrospection(),
