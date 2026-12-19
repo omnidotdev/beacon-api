@@ -4,7 +4,6 @@ import { yoga } from "@elysiajs/graphql-yoga";
 import { useDisableIntrospection } from "@graphql-yoga/plugin-disable-introspection";
 import { registerSchemas } from "@omnidotdev/providers/events";
 import { Elysia } from "elysia";
-import { rateLimit } from "elysia-rate-limit";
 import { useGrafast } from "grafast/envelop";
 import { makeSchema } from "postgraphile";
 
@@ -12,6 +11,7 @@ import { env, validateEnv } from "./lib/config/env";
 import graphilePreset from "./lib/config/graphile.config";
 import { createContext } from "./lib/graphql/context";
 import queryLimitsPlugin from "./lib/graphql/plugins/queryLimits.plugin";
+import { globalRateLimit } from "./lib/rateLimit/clientKey";
 
 // Build the GraphQL schema database-first from Postgres at boot (custom plans
 // in BeaconPlugin close over runtime singletons, so makeSchema, not export)
@@ -108,12 +108,7 @@ const app = new Elysia()
     }),
   )
   // Rate limiting
-  .use(
-    rateLimit({
-      max: 100,
-      duration: 60_000,
-    }),
-  )
+  .use(globalRateLimit())
   .get("/health", () => ({
     status: "ok",
     timestamp: new Date().toISOString(),
