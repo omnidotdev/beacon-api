@@ -1,5 +1,6 @@
 import {
   boolean,
+  index,
   integer,
   pgTable,
   text,
@@ -59,9 +60,25 @@ export const memories = pgTable(
       .notNull(),
     // Soft delete tombstone
     deletedAt: timestamp("deleted_at", { withTimezone: true }),
+    // When the server last wrote this row, by its own clock. `memoriesSince`
+    // pages by it, so a device with a skewed clock cannot hide its changes
+    // behind another device's cursor. `updatedAt` stays the device's time
+    // and decides which edit wins
+    changedAt: timestamp("changed_at", { withTimezone: true })
+      .defaultNow()
+      .notNull(),
   },
   (table) => [
     unique("memories_user_content_hash").on(table.userId, table.contentHash),
+    unique("memories_user_gateway_memory_id").on(
+      table.userId,
+      table.gatewayMemoryId,
+    ),
+    index("memories_user_changed_at").on(
+      table.userId,
+      table.changedAt,
+      table.id,
+    ),
   ],
 );
 

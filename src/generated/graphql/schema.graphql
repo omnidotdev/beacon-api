@@ -116,6 +116,13 @@ input PushMemoryInput {
   gatewayMemoryId: String!
   category: String!
   content: String!
+
+  """
+  For a delete, the SHA-256 of the content the memory had, so a delete
+  under an id the server never saw still finds that memory. Ignored on
+  live memories, whose hash the server computes
+  """
+  contentHash: String
   tags: String
   pinned: Boolean
   accessCount: Int

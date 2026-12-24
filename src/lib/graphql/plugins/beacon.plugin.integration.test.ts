@@ -5,17 +5,19 @@
  * otherwise.
  */
 
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { drizzle } from "drizzle-orm/node-postgres";
 import { migrate } from "drizzle-orm/node-postgres/migrator";
-import type { GraphQLSchema } from "graphql";
+import { type GraphQLSchema, printSchema } from "graphql";
 import { Pool } from "pg";
 import { makeSchema } from "postgraphile";
 import { makePgService } from "postgraphile/adaptors/pg";
 import { grafast as run } from "postgraphile/grafast";
 
 import preset from "../../config/graphile.config";
+import { computeContentHash } from "../../crypto/hash";
 import { memories, users } from "../../db/schema";
+import { events } from "../../providers";
 
 const databaseUrl = process.env.TEST_DATABASE_URL;
 
@@ -26,6 +28,7 @@ describe.skipIf(!databaseUrl)("memory sync against Postgres", () => {
   let schema: GraphQLSchema;
   let resolvedPreset: GraphileConfig.ResolvedPreset;
   let userId: string;
+  let otherUserId: string;
 
   beforeAll(async () => {
     pgPool = new Pool({ connectionString: databaseUrl });
@@ -42,16 +45,22 @@ describe.skipIf(!databaseUrl)("memory sync against Postgres", () => {
       .values({ identityProviderId: `sync-test-${crypto.randomUUID()}` })
       .returning();
     userId = user.id;
+    const [other] = await db
+      .insert(users)
+      .values({ identityProviderId: `sync-test-${crypto.randomUUID()}` })
+      .returning();
+    otherUserId = other.id;
   });
 
   afterAll(async () => {
     await pgPool?.end();
   });
 
-  /** Run `source` as the test user */
+  /** Run `source` as `asUser`, the test user unless named */
   const execute = async (
     source: string,
     variableValues: Record<string, unknown> = {},
+    asUser = userId,
   ) =>
     (await run({
       schema,
@@ -61,7 +70,7 @@ describe.skipIf(!databaseUrl)("memory sync against Postgres", () => {
       requestContext: {},
       contextValue: {
         observer: {
-          id: userId,
+          id: asUser,
           email: null,
           name: null,
           avatarUrl: null,
@@ -75,8 +84,9 @@ describe.skipIf(!databaseUrl)("memory sync against Postgres", () => {
   const gql = async (
     source: string,
     variableValues: Record<string, unknown> = {},
+    asUser = userId,
   ) => {
-    const result = await execute(source, variableValues);
+    const result = await execute(source, variableValues, asUser);
     expect(result.errors).toBeUndefined();
     return result.data ?? {};
   };
@@ -86,6 +96,9 @@ describe.skipIf(!databaseUrl)("memory sync against Postgres", () => {
   }`;
   const DELETE = `mutation Delete($id: String!) {
     deleteMemory(gatewayMemoryId: $id)
+  }`;
+  const UPDATE = `mutation Update($id: String!, $pinned: Boolean) {
+    updateMemory(gatewayMemoryId: $id, pinned: $pinned) { gatewayMemoryId pinned }
   }`;
   const SINCE = `query MemoriesSince($since: String!, $deviceId: String!) {
     observer {
@@ -106,16 +119,37 @@ describe.skipIf(!databaseUrl)("memory sync against Postgres", () => {
     updatedAt,
   });
 
-  /** The stored row for gateway memory `id` */
-  const stored = async (id: string) => {
+  /** `asUser`'s stored row for gateway memory `id` */
+  const stored = async (id: string, asUser = userId) => {
     const { and, eq } = await import("drizzle-orm");
     const [row] = await db
       .select()
       .from(memories)
       .where(
-        and(eq(memories.userId, userId), eq(memories.gatewayMemoryId, id)),
+        and(eq(memories.userId, asUser), eq(memories.gatewayMemoryId, id)),
       );
     return row;
+  };
+
+  /** Age every change past the settle window, so `memoriesSince` sends it */
+  const settle = async () => {
+    await pgPool.query(
+      "UPDATE memories SET changed_at = changed_at - interval '1 minute'",
+    );
+  };
+
+  /** The page `memoriesSince` sends from `since` */
+  const pull = async (since: string) => {
+    const data = (await gql(SINCE, { since, deviceId: "test-device" })) as {
+      observer: {
+        memoriesSince: {
+          memories: { gatewayMemoryId: string; deletedAt: string | null }[];
+          cursor: string;
+          hasMore: boolean;
+        };
+      };
+    };
+    return data.observer.memoriesSince;
   };
 
   test("a zone-less gateway timestamp is stored as UTC", async () => {
@@ -252,12 +286,204 @@ describe.skipIf(!databaseUrl)("memory sync against Postgres", () => {
     expect(await stored("mem_batch_ok")).toBeUndefined();
   });
 
+  test("a delete under an id the server never saw finds the memory by its hash", async () => {
+    await gql(PUSH, {
+      input: [memory("mem_known", "Only by hash", "2026-12-11 10:00:00")],
+    });
+    // Another device learned it too, but never pushed it, then deleted it
+    const { pushMemories } = await gql(PUSH, {
+      input: [
+        {
+          ...memory("mem_never_pushed", "", "2026-12-11 11:00:00"),
+          tags: "[]",
+          contentHash: await computeContentHash("Only by hash"),
+          deletedAt: "2026-12-11 11:00:00",
+        },
+      ],
+    });
+    expect(pushMemories).toEqual({ pushed: 0, updated: 1, duplicates: 0 });
+    const row = await stored("mem_known");
+    expect(row?.deletedAt).not.toBeNull();
+    expect(row?.content).toBe("");
+  });
+
+  test("a delete and an edit of the same memory at once leave it deleted", async () => {
+    for (let n = 0; n < 10; n++) {
+      const id = `mem_race_${n}`;
+      await gql(PUSH, {
+        input: [memory(id, `Racing ${n}`, "2026-12-12 10:00:00")],
+      });
+      await Promise.all([
+        gql(PUSH, {
+          input: [
+            {
+              ...memory(id, "", "2026-12-12 11:00:00"),
+              tags: "[]",
+              deletedAt: "2026-12-12 11:00:00",
+            },
+          ],
+        }),
+        gql(PUSH, {
+          input: [memory(id, `Edited ${n}`, "2999-01-01 00:00:00")],
+        }),
+      ]);
+      const row = await stored(id);
+      expect(row?.deletedAt).not.toBeNull();
+      expect(row?.content).toBe("");
+    }
+  });
+
+  test("two users with the same ids and content never touch each other's memories", async () => {
+    const both = memory(
+      "mem_same_id",
+      "Same everywhere",
+      "2026-12-13 10:00:00",
+    );
+    await gql(PUSH, { input: [both] });
+    await gql(PUSH, { input: [both] }, otherUserId);
+    // The other user's second device merges into the other user's memory
+    await gql(
+      PUSH,
+      {
+        input: [
+          memory("mem_other_alias", "Same everywhere", "2026-12-13 10:00:00"),
+        ],
+      },
+      otherUserId,
+    );
+
+    // This user cannot find, edit or delete it by the other user's alias
+    expect((await gql(DELETE, { id: "mem_other_alias" })).deleteMemory).toBe(
+      false,
+    );
+    const edit = await execute(UPDATE, { id: "mem_other_alias", pinned: true });
+    expect(edit.errors).toBeDefined();
+    const pushedDelete = await gql(PUSH, {
+      input: [
+        {
+          ...memory("mem_other_alias", "", "2026-12-13 11:00:00"),
+          tags: "[]",
+          deletedAt: "2026-12-13 11:00:00",
+        },
+      ],
+    });
+    expect(pushedDelete.pushMemories).toEqual({
+      pushed: 0,
+      updated: 0,
+      duplicates: 1,
+    });
+    expect((await stored("mem_same_id", otherUserId))?.deletedAt).toBeNull();
+
+    // Deleting this user's copy leaves the other user's live
+    expect((await gql(DELETE, { id: "mem_same_id" })).deleteMemory).toBe(true);
+    expect((await stored("mem_same_id"))?.deletedAt).not.toBeNull();
+    const theirs = await stored("mem_same_id", otherUserId);
+    expect(theirs?.deletedAt).toBeNull();
+    expect(theirs?.content).toBe("Same everywhere");
+
+    // The other user still finds it by the alias
+    expect(
+      (await gql(DELETE, { id: "mem_other_alias" }, otherUserId)).deleteMemory,
+    ).toBe(true);
+    expect(
+      (await stored("mem_same_id", otherUserId))?.deletedAt,
+    ).not.toBeNull();
+  });
+
+  test("updateMemory finds a memory by an alias and refuses a tombstone", async () => {
+    await gql(PUSH, {
+      input: [memory("mem_pin_a", "Pin me", "2026-12-14 10:00:00")],
+    });
+    await gql(PUSH, {
+      input: [memory("mem_pin_b", "Pin me", "2026-12-14 10:00:00")],
+    });
+    const { updateMemory } = (await gql(UPDATE, {
+      id: "mem_pin_b",
+      pinned: true,
+    })) as { updateMemory: { gatewayMemoryId: string; pinned: boolean } };
+    expect(updateMemory).toEqual({
+      gatewayMemoryId: "mem_pin_a",
+      pinned: true,
+    });
+
+    await gql(DELETE, { id: "mem_pin_a" });
+    const refused = await execute(UPDATE, { id: "mem_pin_b", pinned: false });
+    expect(refused.errors).toBeDefined();
+    const row = await stored("mem_pin_a");
+    expect(row?.deletedAt).not.toBeNull();
+    expect(row?.content).toBe("");
+  });
+
+  test("deleting a deleted memory again sends no second event", async () => {
+    await gql(PUSH, {
+      input: [memory("mem_once", "Deleted once", "2026-12-15 10:00:00")],
+    });
+    await gql(PUSH, {
+      input: [memory("mem_once_alias", "Deleted once", "2026-12-15 10:00:00")],
+    });
+    const emit = spyOn(events, "emit");
+    try {
+      expect((await gql(DELETE, { id: "mem_once_alias" })).deleteMemory).toBe(
+        true,
+      );
+      expect((await gql(DELETE, { id: "mem_once" })).deleteMemory).toBe(true);
+      const deletes = emit.mock.calls.filter(
+        ([event]) => event.type === "beacon.memory.deleted",
+      );
+      expect(deletes).toHaveLength(1);
+      const canonical = await stored("mem_once");
+      expect(deletes[0]?.[0].data).toEqual({
+        userId,
+        memoryId: canonical?.id,
+        gatewayMemoryId: "mem_once",
+      });
+    } finally {
+      emit.mockRestore();
+    }
+  });
+
+  test("a push of more than 500 memories is refused whole", async () => {
+    const input = Array.from({ length: 501 }, (_, n) =>
+      memory(`mem_too_many_${n}`, `Too many ${n}`, "2026-12-16 10:00:00"),
+    );
+    const result = await execute(PUSH, { input });
+    expect(JSON.stringify(result.errors)).toContain("at most 500");
+    expect(await stored("mem_too_many_0")).toBeUndefined();
+  });
+
+  test("the pull cursor follows the server's clock, not the device's", async () => {
+    await settle();
+    let since = "1970-01-01T00:00:00Z";
+    for (;;) {
+      const page = await pull(since);
+      since = page.cursor;
+      if (!page.hasMore) break;
+    }
+    // A device with a clock years behind pushes after that pull
+    await gql(PUSH, {
+      input: [memory("mem_slow_clock", "From the past", "2020-01-01 00:00:00")],
+    });
+    expect((await pull(since)).memories).toHaveLength(0);
+
+    await settle();
+    const page = await pull(since);
+    expect(page.memories.map((m) => m.gatewayMemoryId)).toEqual([
+      "mem_slow_clock",
+    ]);
+  });
+
+  test("the memory alias table stays out of the GraphQL schema", () => {
+    const sdl = printSchema(schema);
+    expect(sdl).not.toMatch(/memoryAlias|MemoryAlias|memory_alias/);
+  });
+
   test("pages move past many memories changed in the same millisecond", async () => {
     const same = "2026-12-06 10:00:00";
     const input = Array.from({ length: 150 }, (_, n) =>
       memory(`mem_burst_${n}`, `Burst ${n}`, same),
     );
     await gql(PUSH, { input });
+    await settle();
 
     const seen = new Set<string>();
     let since = "2026-12-06T10:00:00Z";
