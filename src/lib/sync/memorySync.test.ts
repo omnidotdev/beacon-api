@@ -58,9 +58,9 @@ describe("decidePush", () => {
     ).toBe("keep");
   });
 
-  test("an edit made after the delete revives the memory", () => {
+  test("not even a newer edit brings a deleted memory back", () => {
     const stored = deleted("2026-12-03T00:00:00Z", "2026-12-03T00:00:00Z");
-    expect(decidePush(stored, live("2026-12-04T00:00:00Z"))).toBe("update");
+    expect(decidePush(stored, live("2026-12-04T00:00:00Z"))).toBe("keep");
   });
 });
 

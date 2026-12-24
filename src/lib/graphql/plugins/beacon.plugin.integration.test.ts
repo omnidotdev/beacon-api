@@ -48,12 +48,12 @@ describe.skipIf(!databaseUrl)("memory sync against Postgres", () => {
     await pgPool?.end();
   });
 
-  /** Run `source` as the test user, failing on any GraphQL error */
-  const gql = async (
+  /** Run `source` as the test user */
+  const execute = async (
     source: string,
     variableValues: Record<string, unknown> = {},
-  ) => {
-    const result = (await run({
+  ) =>
+    (await run({
       schema,
       source,
       variableValues,
@@ -70,6 +70,13 @@ describe.skipIf(!databaseUrl)("memory sync against Postgres", () => {
         db,
       },
     })) as { data?: Record<string, unknown>; errors?: unknown[] };
+
+  /** Run `source` as the test user, failing on any GraphQL error */
+  const gql = async (
+    source: string,
+    variableValues: Record<string, unknown> = {},
+  ) => {
+    const result = await execute(source, variableValues);
     expect(result.errors).toBeUndefined();
     return result.data ?? {};
   };
@@ -166,6 +173,83 @@ describe.skipIf(!databaseUrl)("memory sync against Postgres", () => {
     const row = await stored("mem_pushed_delete");
     expect(row?.deletedAt).not.toBeNull();
     expect(row?.content).toBe("");
+  });
+
+  test("not even a newer edit brings a deleted memory back", async () => {
+    await gql(PUSH, {
+      input: [memory("mem_stays_gone", "Forgotten", "2026-12-07 10:00:00")],
+    });
+    await gql(DELETE, { id: "mem_stays_gone" });
+
+    const { pushMemories } = await gql(PUSH, {
+      input: [memory("mem_stays_gone", "Forgotten", "2999-01-01 00:00:00")],
+    });
+    expect(pushMemories).toEqual({ pushed: 0, updated: 0, duplicates: 1 });
+    const row = await stored("mem_stays_gone");
+    expect(row?.deletedAt).not.toBeNull();
+    expect(row?.content).toBe("");
+  });
+
+  test("a delete from a second device's id deletes the memory both share", async () => {
+    // Two devices learn the same thing, each under its own id
+    await gql(PUSH, {
+      input: [memory("mem_device_a", "Shared fact", "2026-12-08 10:00:00")],
+    });
+    const second = await gql(PUSH, {
+      input: [memory("mem_device_b", "Shared fact", "2026-12-08 11:00:00")],
+    });
+    expect(second.pushMemories).toEqual({
+      pushed: 0,
+      updated: 1,
+      duplicates: 0,
+    });
+
+    // The second device deletes it, sending no content, as gateways do
+    await gql(PUSH, {
+      input: [
+        {
+          ...memory("mem_device_b", "", "2026-12-08 12:00:00"),
+          tags: "[]",
+          deletedAt: "2026-12-08 12:00:00",
+        },
+      ],
+    });
+    const row = await stored("mem_device_a");
+    expect(row?.deletedAt).not.toBeNull();
+    expect(row?.content).toBe("");
+
+    // Its old copy cannot bring the memory back either
+    const stale = await gql(PUSH, {
+      input: [memory("mem_device_b", "Shared fact", "2999-01-01 00:00:00")],
+    });
+    expect(stale.pushMemories).toEqual({
+      pushed: 0,
+      updated: 0,
+      duplicates: 1,
+    });
+  });
+
+  test("deleteMemory finds a memory by a second device's id", async () => {
+    await gql(PUSH, {
+      input: [memory("mem_device_c", "Also shared", "2026-12-09 10:00:00")],
+    });
+    await gql(PUSH, {
+      input: [memory("mem_device_d", "Also shared", "2026-12-09 10:00:00")],
+    });
+    const { deleteMemory } = await gql(DELETE, { id: "mem_device_d" });
+    expect(deleteMemory).toBe(true);
+    expect((await stored("mem_device_c"))?.deletedAt).not.toBeNull();
+  });
+
+  test("a push that fails part way stores none of it", async () => {
+    const result = await execute(PUSH, {
+      input: [
+        memory("mem_batch_ok", "Fine", "2026-12-10 10:00:00"),
+        memory("mem_batch_bad", "Broken", "not a time"),
+      ],
+    });
+    expect(result.errors).toBeDefined();
+    expect(await stored("mem_batch_ok")).toBeUndefined();
   });
 
   test("pages move past many memories changed in the same millisecond", async () => {

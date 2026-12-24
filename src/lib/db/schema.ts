@@ -65,6 +65,35 @@ export const memories = pgTable(
   ],
 );
 
+/**
+ * Other gateway ids a memory is known by. When a second device pushes the
+ * same content under its own id, the push merges into the first device's
+ * memory and records the second id here, so a delete sent by either id finds
+ * the memory
+ */
+export const memoryAlias = pgTable(
+  "memory_alias",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    memoryId: uuid("memory_id")
+      .references(() => memories.id, { onDelete: "cascade" })
+      .notNull(),
+    userId: uuid("user_id")
+      .references(() => users.id, { onDelete: "cascade" })
+      .notNull(),
+    gatewayMemoryId: text("gateway_memory_id").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+  },
+  (table) => [
+    unique("memory_alias_user_gateway_memory_id").on(
+      table.userId,
+      table.gatewayMemoryId,
+    ),
+  ],
+);
+
 export const syncCursors = pgTable(
   "sync_cursors",
   {

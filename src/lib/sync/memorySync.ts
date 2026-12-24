@@ -8,7 +8,7 @@
 type PushDecision =
   /** Store it as a new memory */
   | "insert"
-  /** Write its fields over the stored memory (a newer edit, or a revival) */
+  /** Write its fields over the stored memory (a newer edit) */
   | "update"
   /** Turn the stored memory into a tombstone */
   | "delete"
@@ -33,10 +33,11 @@ interface IncomingState {
  * Decide what a push does with `incoming`, given the memory already stored
  * for it, if any.
  *
- * A delete always wins over the copy it deletes, so a device that has not
- * heard about a delete cannot bring the memory back by pushing its old copy.
- * Only a live push edited after the delete revives it (the memory was
- * learned or changed again); otherwise newer edits win.
+ * Deletes always win, and a deleted memory stays deleted for its id: no push
+ * brings it back, however new, so a device that has not heard about a delete
+ * cannot restore its old copy. Content learned again becomes a new memory
+ * with a new id, which a tombstone never blocks because its hash is
+ * `deleted:<id>`. The gateway keeps the same rule. Otherwise newer edits win.
  */
 export function decidePush(
   stored: StoredState | undefined,
@@ -44,9 +45,7 @@ export function decidePush(
 ): PushDecision {
   if (!stored) return incoming.deletedAt ? "skip" : "insert";
   if (incoming.deletedAt) return stored.deletedAt ? "keep" : "delete";
-  if (stored.deletedAt) {
-    return incoming.updatedAt > stored.deletedAt ? "update" : "keep";
-  }
+  if (stored.deletedAt) return "keep";
   return incoming.updatedAt > stored.updatedAt ? "update" : "keep";
 }
 
