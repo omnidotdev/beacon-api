@@ -1,10 +1,17 @@
-import { and, eq, gte, isNull } from "drizzle-orm";
+import { and, eq, isNull, ne, sql } from "drizzle-orm";
 import type { FieldArgs, Step } from "postgraphile/grafast";
 import { context, lambda, object } from "postgraphile/grafast";
 import { extendSchema, gql } from "postgraphile/utils";
 import { computeContentHash } from "../../crypto/hash";
 import { type Memory, memories, syncCursors, userPreferences } from "../../db";
 import { events } from "../../providers";
+import {
+  decidePush,
+  formatCursor,
+  parseCursor,
+  parseTimestamp,
+  tombstoneHash,
+} from "../../sync/memorySync";
 import type { Observer } from "../context";
 
 const SYNC_PAGE_SIZE = 100;
@@ -25,6 +32,30 @@ interface PushMemoryInput {
   updatedAt: string;
   deletedAt?: string;
 }
+
+/** The time in `value`, or an error naming the field it came from */
+const requireTimestamp = (value: string, field: string): Date => {
+  const date = parseTimestamp(value);
+  if (!date) throw new Error(`Invalid ${field}: expected a timestamp`);
+  return date;
+};
+
+/**
+ * The fields a tombstone keeps: enough for every device to apply the delete,
+ * and none of the memory's content
+ */
+const tombstoneFields = (memoryId: string) => {
+  const now = new Date();
+  return {
+    content: "",
+    contentHash: tombstoneHash(memoryId),
+    tags: "[]",
+    sourceSessionId: null,
+    sourceChannel: null,
+    deletedAt: now,
+    updatedAt: now,
+  };
+};
 
 /** Read the current observer + db from the Grafast context as one object step. */
 const ctx = () =>
@@ -204,26 +235,30 @@ const BeaconPlugin = extendSchema({
             if (!observer) {
               return { memories: [], cursor: since, hasMore: false };
             }
-            const sinceDate = new Date(since);
+            const start = parseCursor(since);
+            if (!start) throw new Error("Invalid since: expected a cursor");
+
+            // Pages run in (updatedAt, id) order, so a page always moves the
+            // cursor, even past many memories changed in the same
+            // millisecond. The cursor holds milliseconds, so compare at that
+            // precision
+            const changedAt = sql`date_trunc('milliseconds', ${memories.updatedAt})`;
+            const startAt = sql`${start.updatedAt.toISOString()}::timestamptz`;
+            const after = start.id
+              ? sql`(${changedAt}, ${memories.id}) > (${startAt}, ${start.id}::uuid)`
+              : sql`${changedAt} >= ${startAt}`;
 
             const results = await db
               .select()
               .from(memories)
-              .where(
-                and(
-                  eq(memories.userId, observer.id),
-                  gte(memories.updatedAt, sinceDate),
-                ),
-              )
-              .orderBy(memories.updatedAt)
+              .where(and(eq(memories.userId, observer.id), after))
+              .orderBy(changedAt, memories.id)
               .limit(SYNC_PAGE_SIZE + 1);
 
             const hasMore = results.length > SYNC_PAGE_SIZE;
             const page = hasMore ? results.slice(0, SYNC_PAGE_SIZE) : results;
-            const cursor =
-              page.length > 0
-                ? page[page.length - 1].updatedAt.toISOString()
-                : since;
+            const last = page.at(-1);
+            const cursor = last ? formatCursor(last.updatedAt, last.id) : since;
 
             const [existingCursor] = await db
               .select()
@@ -350,26 +385,98 @@ const BeaconPlugin = extendSchema({
             let duplicates = 0;
 
             for (const item of input) {
+              const updatedAt = requireTimestamp(item.updatedAt, "updatedAt");
+              const createdAt = requireTimestamp(item.createdAt, "createdAt");
+              const deletedAt = item.deletedAt
+                ? requireTimestamp(item.deletedAt, "deletedAt")
+                : null;
               const contentHash = await computeContentHash(item.content);
-              const [existing] = await db
+
+              // The same memory by id, tombstone included, so an old copy
+              // cannot slip past its delete; else the same content, live
+              const [byId] = await db
                 .select()
                 .from(memories)
                 .where(
                   and(
                     eq(memories.userId, userId),
-                    eq(memories.contentHash, contentHash),
+                    eq(memories.gatewayMemoryId, item.gatewayMemoryId),
                   ),
                 );
+              const [byContent] =
+                byId || deletedAt
+                  ? []
+                  : await db
+                      .select()
+                      .from(memories)
+                      .where(
+                        and(
+                          eq(memories.userId, userId),
+                          eq(memories.contentHash, contentHash),
+                          isNull(memories.deletedAt),
+                        ),
+                      );
+              const existing = byId ?? byContent;
 
-              if (existing) {
-                const incomingUpdatedAt = new Date(item.updatedAt);
-                if (incomingUpdatedAt > existing.updatedAt) {
+              switch (decidePush(existing, { updatedAt, deletedAt })) {
+                case "insert": {
+                  await db.insert(memories).values({
+                    gatewayMemoryId: item.gatewayMemoryId,
+                    userId,
+                    category: item.category,
+                    content: item.content,
+                    contentHash,
+                    tags: item.tags ?? "[]",
+                    pinned: item.pinned ?? false,
+                    accessCount: item.accessCount ?? 0,
+                    sourceSessionId: item.sourceSessionId,
+                    sourceChannel: item.sourceChannel,
+                    originDeviceId: item.originDeviceId,
+                    createdAt,
+                    updatedAt,
+                  });
+                  pushed++;
+                  break;
+                }
+                case "delete": {
+                  if (!existing) break;
+                  // Stamped with the server's clock, so devices with a
+                  // skewed clock still agree on when it was deleted
+                  await db
+                    .update(memories)
+                    .set(tombstoneFields(existing.id))
+                    .where(eq(memories.id, existing.id));
+                  updated++;
+                  break;
+                }
+                case "update": {
+                  if (!existing) break;
+                  // Another live memory may already hold the new content
+                  const [taken] =
+                    contentHash === existing.contentHash
+                      ? []
+                      : await db
+                          .select({ id: memories.id })
+                          .from(memories)
+                          .where(
+                            and(
+                              eq(memories.userId, userId),
+                              eq(memories.contentHash, contentHash),
+                              ne(memories.id, existing.id),
+                            ),
+                          );
+                  if (taken) {
+                    duplicates++;
+                    break;
+                  }
                   await db
                     .update(memories)
                     .set({
-                      gatewayMemoryId: item.gatewayMemoryId,
+                      // The id stays the first device's, so a delete sent by
+                      // that id still finds the memory
                       category: item.category,
                       content: item.content,
+                      contentHash,
                       tags: item.tags ?? existing.tags,
                       pinned: item.pinned ?? existing.pinned,
                       accessCount: Math.max(
@@ -382,44 +489,36 @@ const BeaconPlugin = extendSchema({
                         item.sourceChannel ?? existing.sourceChannel,
                       originDeviceId:
                         item.originDeviceId ?? existing.originDeviceId,
-                      updatedAt: incomingUpdatedAt,
-                      deletedAt: item.deletedAt
-                        ? new Date(item.deletedAt)
-                        : existing.deletedAt,
+                      updatedAt,
+                      // A live edit newer than the delete brings it back
+                      deletedAt: null,
                     })
                     .where(eq(memories.id, existing.id));
                   updated++;
-                } else {
+                  break;
+                }
+                case "keep": {
                   const maxAccess = Math.max(
                     item.accessCount ?? 0,
-                    existing.accessCount,
+                    existing?.accessCount ?? 0,
                   );
-                  if (maxAccess > existing.accessCount) {
+                  if (
+                    existing &&
+                    !existing.deletedAt &&
+                    maxAccess > existing.accessCount
+                  ) {
                     await db
                       .update(memories)
                       .set({ accessCount: maxAccess })
                       .where(eq(memories.id, existing.id));
                   }
                   duplicates++;
+                  break;
                 }
-              } else {
-                await db.insert(memories).values({
-                  gatewayMemoryId: item.gatewayMemoryId,
-                  userId,
-                  category: item.category,
-                  content: item.content,
-                  contentHash,
-                  tags: item.tags ?? "[]",
-                  pinned: item.pinned ?? false,
-                  accessCount: item.accessCount ?? 0,
-                  sourceSessionId: item.sourceSessionId,
-                  sourceChannel: item.sourceChannel,
-                  originDeviceId: item.originDeviceId,
-                  createdAt: new Date(item.createdAt),
-                  updatedAt: new Date(item.updatedAt),
-                  deletedAt: item.deletedAt ? new Date(item.deletedAt) : null,
-                });
-                pushed++;
+                case "skip": {
+                  duplicates++;
+                  break;
+                }
               }
             }
 
@@ -463,10 +562,12 @@ const BeaconPlugin = extendSchema({
                 ),
               );
             if (!existing) return false;
+            // Already a tombstone: its delete time stands
+            if (existing.deletedAt) return true;
 
             await db
               .update(memories)
-              .set({ deletedAt: new Date(), updatedAt: new Date() })
+              .set(tombstoneFields(existing.id))
               .where(eq(memories.id, existing.id));
 
             events
@@ -509,6 +610,7 @@ const BeaconPlugin = extendSchema({
                 and(
                   eq(memories.userId, userId),
                   eq(memories.gatewayMemoryId, gatewayMemoryId),
+                  isNull(memories.deletedAt),
                 ),
               );
             if (!existing) throw new Error("Memory not found");
