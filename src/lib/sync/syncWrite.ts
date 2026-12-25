@@ -44,7 +44,8 @@ export const syncWrite = async <
       sql`SELECT pg_advisory_xact_lock(hashtextextended(${userId}, 0))`,
     );
     // Set once the lock is held, so the time spent waiting for it does not
-    // count against the work
+    // count against the work. A role or database default would start the
+    // timer at BEGIN instead, so none is set
     await tx.execute(sql.raw(`SET LOCAL transaction_timeout = '${total}ms'`));
     return work(tx);
   });

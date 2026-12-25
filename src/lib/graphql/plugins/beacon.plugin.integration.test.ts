@@ -679,14 +679,28 @@ describe.skipIf(!databaseUrl)("memory sync against Postgres", () => {
       mem_merge_x2: target?.id,
     });
     // A delete of x's old content, from a device that never saw the edit,
-    // is for content that merged away: y stays
-    await gql(PUSH, {
-      input: [
-        pushedDelete(
-          "mem_merge_x",
-          "2026-12-21 13:00:00",
-          await computeContentHash("Before"),
-        ),
+    // is for content that merged away: y stays, and the push says so
+    const stale = (await gql(
+      `mutation PushMemories($input: [PushMemoryInput!]!) {
+        pushMemories(input: $input) {
+          duplicates staleDeletes memories { gatewayMemoryId id deleted }
+        }
+      }`,
+      {
+        input: [
+          pushedDelete(
+            "mem_merge_x",
+            "2026-12-21 13:00:00",
+            await computeContentHash("Before"),
+          ),
+        ],
+      },
+    )) as { pushMemories: unknown };
+    expect(stale.pushMemories).toEqual({
+      duplicates: 0,
+      staleDeletes: 1,
+      memories: [
+        { gatewayMemoryId: "mem_merge_x", id: target?.id, deleted: false },
       ],
     });
     expect((await stored("mem_merge_y"))?.deletedAt).toBeNull();
@@ -739,53 +753,80 @@ describe.skipIf(!databaseUrl)("memory sync against Postgres", () => {
   });
 
   test("a push of the most memories a push takes fits its time limit", async () => {
-    const input = Array.from({ length: 200 }, (_, n) =>
-      memory(`mem_full_${n}`, `Full ${n}`, "2026-12-24 10:00:00"),
-    );
-    expect((await gql(PUSH, { input })).pushMemories).toEqual({
-      pushed: 200,
-      updated: 0,
-      duplicates: 0,
-    });
-    // Edits, then deletes by hash under ids the server never saw: the most
-    // lookups a push makes
-    const edits = input.map((item, n) => ({
-      ...item,
-      content: `Full edited ${n}`,
-      updatedAt: "2026-12-24 11:00:00",
-    }));
-    expect((await gql(PUSH, { input: edits })).pushMemories).toEqual({
-      pushed: 0,
-      updated: 200,
-      duplicates: 0,
-    });
+    /** Push `input`, failing past a margin well inside the time limit */
+    const timed = async (input: unknown[]) => {
+      const started = Date.now();
+      const { pushMemories } = await gql(PUSH, { input });
+      expect(Date.now() - started).toBeLessThan(2500);
+      return pushMemories;
+    };
+    const items = (prefix: string, content: string, at: string) =>
+      Array.from({ length: 200 }, (_, n) =>
+        memory(`mem_${prefix}_${n}`, `${content} ${n}`, at),
+      );
+    expect(
+      await timed(items("full_x", "Full x", "2026-12-24 10:00:00")),
+    ).toEqual({ pushed: 200, updated: 0, duplicates: 0 });
+    expect(
+      await timed(items("full_y", "Full y", "2026-12-24 10:00:00")),
+    ).toEqual({ pushed: 200, updated: 0, duplicates: 0 });
+    // Each x edited into y's content: the heaviest path, a merge that
+    // looks up the target, tombstones x and moves its aliases
+    expect(
+      await timed(items("full_x", "Full y", "2026-12-24 11:00:00")),
+    ).toEqual({ pushed: 0, updated: 200, duplicates: 0 });
+    // Deletes by hash under ids the server never saw: a lookup by id, then
+    // by content, then an alias, for each
     const deletes = await Promise.all(
-      edits.map(async (item, n) =>
+      Array.from({ length: 200 }, async (_, n) =>
         pushedDelete(
           `mem_full_other_${n}`,
           "2026-12-24 12:00:00",
-          await computeContentHash(item.content),
+          await computeContentHash(`Full y ${n}`),
         ),
       ),
     );
-    expect((await gql(PUSH, { input: deletes })).pushMemories).toEqual({
+    expect(await timed(deletes)).toEqual({
       pushed: 0,
       updated: 200,
       duplicates: 0,
     });
   });
 
-  test("one user's held sync write does not hold up another user's", async () => {
-    const started = Date.now();
-    const held = syncWrite(db, userId, async (tx) => {
-      await tx.execute(sql`SELECT pg_sleep(1.5)`);
-    });
-    await gql(
-      PUSH,
-      { input: [memory("mem_not_held", "Not held", "2026-12-24 10:00:00")] },
-      otherUserId,
-    );
+  test("one user's held sync write holds up only that user's writes", async () => {
+    /** Hold a sync write of `asUser` for 1.5s, resolving once it holds the lock */
+    const hold = async (asUser: string) => {
+      let locked: () => void = () => {};
+      const holding = new Promise<void>((resolve) => {
+        locked = resolve;
+      });
+      const held = syncWrite(db, asUser, async (tx) => {
+        locked();
+        await tx.execute(sql`SELECT pg_sleep(1.5)`);
+      });
+      await holding;
+      // Wrapped, so awaiting this waits for the lock, not the whole write
+      return { held };
+    };
+    const push = (id: string, asUser: string) =>
+      gql(
+        PUSH,
+        { input: [memory(id, `Held ${id}`, "2026-12-24 10:00:00")] },
+        asUser,
+      );
+
+    // Another user's push goes straight through
+    let { held } = await hold(userId);
+    let started = Date.now();
+    await push("mem_not_held", otherUserId);
     expect(Date.now() - started).toBeLessThan(1000);
+    await held;
+
+    // The same user's push waits for the lock
+    ({ held } = await hold(userId));
+    started = Date.now();
+    await push("mem_held", userId);
+    expect(Date.now() - started).toBeGreaterThan(1000);
     await held;
   });
 

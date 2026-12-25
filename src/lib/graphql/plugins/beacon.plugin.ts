@@ -342,6 +342,11 @@ const BeaconPlugin = extendSchema({
       updated: Int!
       duplicates: Int!
       """
+      Deletes left out because they were for content that has since merged
+      into another memory, which stays (each is listed in memories, not deleted)
+      """
+      staleDeletes: Int!
+      """
       Each pushed memory the server holds, by the id the push sent. A delete
       of a memory the server never had is left out
       """
@@ -595,6 +600,7 @@ const BeaconPlugin = extendSchema({
             let pushed = 0;
             let updated = 0;
             let duplicates = 0;
+            let staleDeletes = 0;
             const placed: {
               gatewayMemoryId: string;
               id: string;
@@ -712,11 +718,11 @@ const BeaconPlugin = extendSchema({
                     // always goes through, whatever it was edited to first
                     const stale =
                       existing.gatewayMemoryId !== item.gatewayMemoryId &&
-                      item.contentHash !== undefined &&
+                      item.contentHash != null &&
                       item.contentHash !== existing.contentHash &&
                       (await hasOwnTombstone(tx, userId, item.gatewayMemoryId));
                     if (stale) {
-                      duplicates++;
+                      staleDeletes++;
                       place(item.gatewayMemoryId, existing);
                       break;
                     }
@@ -853,7 +859,13 @@ const BeaconPlugin = extendSchema({
               })
               .catch((err) => console.warn("[beacon] Event emit failed", err));
 
-            return { pushed, updated, duplicates, memories: placed };
+            return {
+              pushed,
+              updated,
+              duplicates,
+              staleDeletes,
+              memories: placed,
+            };
           },
         ),
 

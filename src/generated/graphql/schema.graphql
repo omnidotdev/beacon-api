@@ -162,6 +162,12 @@ type PushMemoriesResult {
   duplicates: Int!
 
   """
+  Deletes left out because they were for content that has since merged
+  into another memory, which stays (each is listed in memories, not deleted)
+  """
+  staleDeletes: Int!
+
+  """
   Each pushed memory the server holds, by the id the push sent. A delete
   of a memory the server never had is left out
   """
