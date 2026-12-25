@@ -56,6 +56,11 @@ type Mutation {
     """
     input: [PushMemoryInput!]!
   ): PushMemoriesResult!
+
+  """
+  Delete a memory the user chose to delete, and every other copy of it
+  the user's devices learned, each by its own id
+  """
   deleteMemory(gatewayMemoryId: String!): Boolean!
   updateMemory(gatewayMemoryId: String!, pinned: Boolean): Memory!
 }
@@ -66,6 +71,10 @@ type Observer {
   name: String
   avatarUrl: String
   preferences: UserPreferences
+
+  """
+  Live memories, each content once (devices may each keep a copy)
+  """
   memories(category: String, limit: Int): [Memory!]!
   memoriesSince(since: String!, deviceId: String!): MemorySyncPayload!
 }
@@ -94,7 +103,11 @@ type Memory {
   gatewayMemoryId: String!
   category: String!
   content: String!
-  contentHash: String!
+
+  """
+  SHA-256 of the content, for dedup when reading. Null on a tombstone
+  """
+  contentHash: String
   tags: String!
   pinned: Boolean!
   accessCount: Int!

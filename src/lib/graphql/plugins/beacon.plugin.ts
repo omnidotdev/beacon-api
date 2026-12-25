@@ -1,15 +1,30 @@
-import { and, eq, gte, isNull } from "drizzle-orm";
+import { and, desc, eq, isNull, ne, sql } from "drizzle-orm";
 import type { FieldArgs, Step } from "postgraphile/grafast";
 import { context, lambda, object } from "postgraphile/grafast";
 import { extendSchema, gql } from "postgraphile/utils";
 import { computeContentHash } from "../../crypto/hash";
 import { type Memory, memories, syncCursors, userPreferences } from "../../db";
 import { events } from "../../providers";
+import {
+  decidePush,
+  formatCursor,
+  parseCursor,
+  parseTimestamp,
+} from "../../sync/memorySync";
+import { SYNC_SETTLE_SECONDS, syncWrite } from "../../sync/syncWrite";
 import type { Observer } from "../context";
 
 const SYNC_PAGE_SIZE = 100;
 
+/**
+ * The most memories one push may carry: what the gateway sends a request,
+ * and few enough that a push's lookups fit well inside a sync write's time
+ * limit (see `syncWrite`)
+ */
+const MAX_PUSH_SIZE = 200;
+
 type Db = Grafast.Context["db"];
+type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 
 interface PushMemoryInput {
   gatewayMemoryId: string;
@@ -26,6 +41,111 @@ interface PushMemoryInput {
   deletedAt?: string;
 }
 
+/** The time in `value`, or an error naming the field it came from */
+const requireTimestamp = (value: string, field: string): Date => {
+  const date = parseTimestamp(value);
+  if (!date) throw new Error(`Invalid ${field}: expected a timestamp`);
+  return date;
+};
+
+/**
+ * The server's clock at the moment of a write, for `changedAt`, to the
+ * millisecond the pull cursor holds, so the pull can page by the column as
+ * stored and use its index
+ */
+const writeTime = () => sql`date_trunc('milliseconds', clock_timestamp())`;
+
+/** A memory a write tombstoned, for its `beacon.memory.deleted` event */
+interface Deleted {
+  id: string;
+  gatewayMemoryId: string;
+}
+
+/** Tell listeners `userId` deleted `memory` */
+const emitDeleted = (userId: string, memory: Deleted) => {
+  events
+    .emit({
+      type: "beacon.memory.deleted",
+      data: {
+        userId,
+        memoryId: memory.id,
+        gatewayMemoryId: memory.gatewayMemoryId,
+      },
+      subject: userId,
+    })
+    .catch((err) => console.warn("[beacon] Event emit failed", err));
+};
+
+/**
+ * The fields a tombstone keeps: its id and times, enough for every device to
+ * apply the delete, and nothing of the memory's content or derived from it
+ */
+const tombstoneFields = () => {
+  const now = new Date();
+  return {
+    category: "general",
+    content: "",
+    contentHash: null,
+    tags: "[]",
+    pinned: false,
+    accessCount: 0,
+    sourceSessionId: null,
+    sourceChannel: null,
+    originDeviceId: null,
+    deletedAt: now,
+    updatedAt: now,
+    changedAt: writeTime(),
+  };
+};
+
+/**
+ * `userId`'s memory with `gatewayMemoryId`, tombstone included, locked until
+ * the transaction ends. A memory is only ever found by its id: nothing is
+ * matched by content
+ */
+const findByGatewayId = async (
+  tx: Tx,
+  userId: string,
+  gatewayMemoryId: string,
+): Promise<Memory | undefined> => {
+  const [row] = await tx
+    .select()
+    .from(memories)
+    .where(
+      and(
+        eq(memories.userId, userId),
+        eq(memories.gatewayMemoryId, gatewayMemoryId),
+      ),
+    )
+    .for("update");
+  return row;
+};
+
+/**
+ * `rows` with each content once, keeping the first row that has it. Sync
+ * never merges memories, so devices that learned the same fact each keep
+ * their own; readers show it once
+ */
+const dedupeByContent = <M extends { contentHash: string | null }>(
+  rows: M[],
+): M[] => {
+  const seen = new Set<string>();
+  return rows.filter((row) => {
+    if (row.contentHash === null) return true;
+    if (seen.has(row.contentHash)) return false;
+    seen.add(row.contentHash);
+    return true;
+  });
+};
+
+/** Only `userId`'s memory `id`, and only while it is live */
+const liveRow = (userId: string, id: string) =>
+  and(
+    eq(memories.id, id),
+    eq(memories.userId, userId),
+    isNull(memories.deletedAt),
+  );
+
 /** Read the current observer + db from the Grafast context as one object step. */
 const ctx = () =>
   object({ observer: context().get("observer"), db: context().get("db") });
@@ -33,7 +153,7 @@ const ctx = () =>
 /**
  * Beacon's curated, sync-oriented GraphQL surface, ported from the previous
  * hand-written graphql-yoga schema onto the Postgraphile/Grafast runtime.
- * Custom logic (LWW merge, content-hash dedup, sync cursors, the observer
+ * Custom logic (per-id last-writer-wins sync, sync cursors, the observer
  * viewer pattern) runs inside `lambda` plan steps that call Drizzle directly.
  */
 const BeaconPlugin = extendSchema({
@@ -44,6 +164,7 @@ const BeaconPlugin = extendSchema({
       name: String
       avatarUrl: String
       preferences: UserPreferences
+      "Live memories, each content once (devices may each keep a copy)"
       memories(category: String, limit: Int): [Memory!]!
       memoriesSince(since: String!, deviceId: String!): MemorySyncPayload!
     }
@@ -72,7 +193,8 @@ const BeaconPlugin = extendSchema({
       gatewayMemoryId: String!
       category: String!
       content: String!
-      contentHash: String!
+      "SHA-256 of the content, for dedup when reading. Null on a tombstone"
+      contentHash: String
       tags: String!
       pinned: Boolean!
       accessCount: Int!
@@ -122,6 +244,10 @@ const BeaconPlugin = extendSchema({
       updatePreferences(input: UpdatePreferencesInput!): UserPreferences!
       createGatewaySession: GatewaySession!
       pushMemories(input: [PushMemoryInput!]!): PushMemoriesResult!
+      """
+      Delete a memory the user chose to delete, and every other copy of it
+      the user's devices learned, each by its own id
+      """
       deleteMemory(gatewayMemoryId: String!): Boolean!
       updateMemory(gatewayMemoryId: String!, pinned: Boolean): Memory!
     }
@@ -171,14 +297,15 @@ const BeaconPlugin = extendSchema({
             ];
             if (category) conditions.push(eq(memories.category, category));
 
-            const query = db
+            const rows = await db
               .select()
               .from(memories)
               .where(and(...conditions))
-              .orderBy(memories.updatedAt);
-
-            if (limit && limit > 0) query.limit(limit);
-            return query;
+              .orderBy(desc(memories.updatedAt), memories.id);
+            // Devices that learned the same fact each keep their own memory;
+            // the list shows it once, as its latest copy
+            const shown = dedupeByContent(rows).reverse();
+            return limit && limit > 0 ? shown.slice(0, limit) : shown;
           },
         ),
 
@@ -204,26 +331,31 @@ const BeaconPlugin = extendSchema({
             if (!observer) {
               return { memories: [], cursor: since, hasMore: false };
             }
-            const sinceDate = new Date(since);
+            const start = parseCursor(since);
+            if (!start) throw new Error("Invalid since: expected a cursor");
+
+            // Pages run in (changedAt, id) order, by the server's clock, so a
+            // page always moves the cursor, even past many memories changed
+            // in the same millisecond. Writes store `changedAt` to the
+            // millisecond the cursor holds
+            const changedAt = memories.changedAt;
+            const settled = sql`${memories.changedAt} <= now() - make_interval(secs => ${SYNC_SETTLE_SECONDS})`;
+            const startAt = sql`${start.updatedAt.toISOString()}::timestamptz`;
+            const after = start.id
+              ? sql`(${changedAt}, ${memories.id}) > (${startAt}, ${start.id}::uuid)`
+              : sql`${changedAt} >= ${startAt}`;
 
             const results = await db
               .select()
               .from(memories)
-              .where(
-                and(
-                  eq(memories.userId, observer.id),
-                  gte(memories.updatedAt, sinceDate),
-                ),
-              )
-              .orderBy(memories.updatedAt)
+              .where(and(eq(memories.userId, observer.id), after, settled))
+              .orderBy(changedAt, memories.id)
               .limit(SYNC_PAGE_SIZE + 1);
 
             const hasMore = results.length > SYNC_PAGE_SIZE;
             const page = hasMore ? results.slice(0, SYNC_PAGE_SIZE) : results;
-            const cursor =
-              page.length > 0
-                ? page[page.length - 1].updatedAt.toISOString()
-                : since;
+            const last = page.at(-1);
+            const cursor = last ? formatCursor(last.changedAt, last.id) : since;
 
             const [existingCursor] = await db
               .select()
@@ -344,85 +476,133 @@ const BeaconPlugin = extendSchema({
             input: PushMemoryInput[];
           }) => {
             if (!observer) throw new Error("Unauthorized");
+            if (input.length > MAX_PUSH_SIZE) {
+              throw new Error(
+                `A push takes at most ${MAX_PUSH_SIZE} memories; send them in batches`,
+              );
+            }
             const userId = observer.id;
             let pushed = 0;
             let updated = 0;
             let duplicates = 0;
+            const deleted: Deleted[] = [];
 
-            for (const item of input) {
-              const contentHash = await computeContentHash(item.content);
-              const [existing] = await db
-                .select()
-                .from(memories)
-                .where(
-                  and(
-                    eq(memories.userId, userId),
-                    eq(memories.contentHash, contentHash),
-                  ),
+            // One transaction, so a failed item leaves none of the push
+            // applied and the gateway can send it all again
+            await syncWrite(db, userId, async (tx) => {
+              for (const item of input) {
+                const updatedAt = requireTimestamp(item.updatedAt, "updatedAt");
+                const createdAt = requireTimestamp(item.createdAt, "createdAt");
+                const deletedAt = item.deletedAt
+                  ? requireTimestamp(item.deletedAt, "deletedAt")
+                  : null;
+                // The memory by its id, tombstone included, so an old copy
+                // cannot slip past its delete. Never by content: two devices
+                // that learn the same fact keep two memories
+                const existing = await findByGatewayId(
+                  tx,
+                  userId,
+                  item.gatewayMemoryId,
                 );
 
-              if (existing) {
-                const incomingUpdatedAt = new Date(item.updatedAt);
-                if (incomingUpdatedAt > existing.updatedAt) {
-                  await db
-                    .update(memories)
-                    .set({
+                switch (decidePush(existing, { updatedAt, deletedAt })) {
+                  case "insert": {
+                    // The user's lock keeps every other write out, so no row
+                    // can appear under this id before the insert
+                    await tx.insert(memories).values({
                       gatewayMemoryId: item.gatewayMemoryId,
+                      userId,
                       category: item.category,
                       content: item.content,
-                      tags: item.tags ?? existing.tags,
-                      pinned: item.pinned ?? existing.pinned,
-                      accessCount: Math.max(
-                        item.accessCount ?? 0,
-                        existing.accessCount,
-                      ),
-                      sourceSessionId:
-                        item.sourceSessionId ?? existing.sourceSessionId,
-                      sourceChannel:
-                        item.sourceChannel ?? existing.sourceChannel,
-                      originDeviceId:
-                        item.originDeviceId ?? existing.originDeviceId,
-                      updatedAt: incomingUpdatedAt,
-                      deletedAt: item.deletedAt
-                        ? new Date(item.deletedAt)
-                        : existing.deletedAt,
-                    })
-                    .where(eq(memories.id, existing.id));
-                  updated++;
-                } else {
-                  const maxAccess = Math.max(
-                    item.accessCount ?? 0,
-                    existing.accessCount,
-                  );
-                  if (maxAccess > existing.accessCount) {
-                    await db
-                      .update(memories)
-                      .set({ accessCount: maxAccess })
-                      .where(eq(memories.id, existing.id));
+                      contentHash: await computeContentHash(item.content),
+                      tags: item.tags ?? "[]",
+                      pinned: item.pinned ?? false,
+                      accessCount: item.accessCount ?? 0,
+                      sourceSessionId: item.sourceSessionId,
+                      sourceChannel: item.sourceChannel,
+                      originDeviceId: item.originDeviceId,
+                      createdAt,
+                      updatedAt,
+                      changedAt: writeTime(),
+                    });
+                    pushed++;
+                    break;
                   }
-                  duplicates++;
+                  case "delete": {
+                    if (!existing) break;
+                    // Stamped with the server's clock, so devices with a
+                    // skewed clock still agree on when it was deleted
+                    const [row] = await tx
+                      .update(memories)
+                      .set(tombstoneFields())
+                      .where(liveRow(userId, existing.id))
+                      .returning({
+                        id: memories.id,
+                        gatewayMemoryId: memories.gatewayMemoryId,
+                      });
+                    if (row) {
+                      updated++;
+                      deleted.push(row);
+                    } else duplicates++;
+                    break;
+                  }
+                  case "update": {
+                    if (!existing) break;
+                    const [row] = await tx
+                      .update(memories)
+                      .set({
+                        category: item.category,
+                        content: item.content,
+                        contentHash: await computeContentHash(item.content),
+                        tags: item.tags ?? existing.tags,
+                        pinned: item.pinned ?? existing.pinned,
+                        accessCount: Math.max(
+                          item.accessCount ?? 0,
+                          existing.accessCount,
+                        ),
+                        sourceSessionId:
+                          item.sourceSessionId ?? existing.sourceSessionId,
+                        sourceChannel:
+                          item.sourceChannel ?? existing.sourceChannel,
+                        originDeviceId:
+                          item.originDeviceId ?? existing.originDeviceId,
+                        updatedAt,
+                        changedAt: writeTime(),
+                      })
+                      // A memory deleted meanwhile stays deleted
+                      .where(liveRow(userId, existing.id))
+                      .returning({ id: memories.id });
+                    if (row) updated++;
+                    else duplicates++;
+                    break;
+                  }
+                  case "keep": {
+                    const maxAccess = Math.max(
+                      item.accessCount ?? 0,
+                      existing?.accessCount ?? 0,
+                    );
+                    if (
+                      existing &&
+                      !existing.deletedAt &&
+                      maxAccess > existing.accessCount
+                    ) {
+                      await tx
+                        .update(memories)
+                        .set({ accessCount: maxAccess, changedAt: writeTime() })
+                        .where(liveRow(userId, existing.id));
+                    }
+                    duplicates++;
+                    break;
+                  }
+                  case "skip": {
+                    duplicates++;
+                    break;
+                  }
                 }
-              } else {
-                await db.insert(memories).values({
-                  gatewayMemoryId: item.gatewayMemoryId,
-                  userId,
-                  category: item.category,
-                  content: item.content,
-                  contentHash,
-                  tags: item.tags ?? "[]",
-                  pinned: item.pinned ?? false,
-                  accessCount: item.accessCount ?? 0,
-                  sourceSessionId: item.sourceSessionId,
-                  sourceChannel: item.sourceChannel,
-                  originDeviceId: item.originDeviceId,
-                  createdAt: new Date(item.createdAt),
-                  updatedAt: new Date(item.updatedAt),
-                  deletedAt: item.deletedAt ? new Date(item.deletedAt) : null,
-                });
-                pushed++;
               }
-            }
+            });
 
+            for (const memory of deleted) emitDeleted(userId, memory);
             events
               .emit({
                 type: "beacon.memories.synced",
@@ -453,30 +633,48 @@ const BeaconPlugin = extendSchema({
           }) => {
             if (!observer) throw new Error("Unauthorized");
             const userId = observer.id;
-            const [existing] = await db
-              .select()
-              .from(memories)
-              .where(
-                and(
-                  eq(memories.userId, userId),
-                  eq(memories.gatewayMemoryId, gatewayMemoryId),
-                ),
+            const outcome = await syncWrite(db, userId, async (tx) => {
+              const existing = await findByGatewayId(
+                tx,
+                userId,
+                gatewayMemoryId,
               );
-            if (!existing) return false;
-
-            await db
-              .update(memories)
-              .set({ deletedAt: new Date(), updatedAt: new Date() })
-              .where(eq(memories.id, existing.id));
-
-            events
-              .emit({
-                type: "beacon.memory.deleted",
-                data: { userId, gatewayMemoryId },
-                subject: userId,
-              })
-              .catch((err) => console.warn("[beacon] Event emit failed", err));
-
+              if (!existing) return "missing" as const;
+              // Already a tombstone: its delete time stands, and its event
+              // went out when it was deleted
+              if (existing.deletedAt) return [];
+              const gone = await tx
+                .update(memories)
+                .set(tombstoneFields())
+                .where(liveRow(userId, existing.id))
+                .returning({
+                  id: memories.id,
+                  gatewayMemoryId: memories.gatewayMemoryId,
+                });
+              // The user deleted the fact, so every copy another device
+              // learned goes too, each as a delete of its own id
+              const copies =
+                existing.contentHash === null
+                  ? []
+                  : await tx
+                      .update(memories)
+                      .set(tombstoneFields())
+                      .where(
+                        and(
+                          eq(memories.userId, userId),
+                          eq(memories.contentHash, existing.contentHash),
+                          ne(memories.id, existing.id),
+                          isNull(memories.deletedAt),
+                        ),
+                      )
+                      .returning({
+                        id: memories.id,
+                        gatewayMemoryId: memories.gatewayMemoryId,
+                      });
+              return [...gone, ...copies];
+            });
+            if (outcome === "missing") return false;
+            for (const memory of outcome) emitDeleted(userId, memory);
             return true;
           },
         ),
@@ -502,30 +700,36 @@ const BeaconPlugin = extendSchema({
           }) => {
             if (!observer) throw new Error("Unauthorized");
             const userId = observer.id;
-            const [existing] = await db
-              .select()
-              .from(memories)
-              .where(
-                and(
-                  eq(memories.userId, userId),
-                  eq(memories.gatewayMemoryId, gatewayMemoryId),
-                ),
+            const result = await syncWrite(db, userId, async (tx) => {
+              // A tombstone is not edited
+              const existing = await findByGatewayId(
+                tx,
+                userId,
+                gatewayMemoryId,
               );
-            if (!existing) throw new Error("Memory not found");
-
-            const updates: Record<string, unknown> = { updatedAt: new Date() };
-            if (pinned !== undefined) updates.pinned = pinned;
-
-            const [result] = await db
-              .update(memories)
-              .set(updates)
-              .where(eq(memories.id, existing.id))
-              .returning();
+              if (!existing || existing.deletedAt) return undefined;
+              const [row] = await tx
+                .update(memories)
+                .set({
+                  updatedAt: new Date(),
+                  changedAt: writeTime(),
+                  ...(pinned === undefined ? {} : { pinned }),
+                })
+                .where(liveRow(userId, existing.id))
+                .returning();
+              return row;
+            });
+            if (!result) throw new Error("Memory not found");
 
             events
               .emit({
                 type: "beacon.memory.updated",
-                data: { userId, gatewayMemoryId, pinned },
+                data: {
+                  userId,
+                  memoryId: result.id,
+                  gatewayMemoryId: result.gatewayMemoryId,
+                  pinned,
+                },
                 subject: userId,
               })
               .catch((err) => console.warn("[beacon] Event emit failed", err));
