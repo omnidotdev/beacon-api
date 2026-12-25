@@ -83,8 +83,22 @@ export const memories = pgTable(
       table.changedAt,
       table.id,
     ),
+    // Deleting a memory finds the user's other copies of it by content
+    index("memories_user_content_hash").on(table.userId, table.contentHash),
   ],
 );
+
+/**
+ * Gatekeeper accounts that were deleted, by the SHA-256 of their id and
+ * nothing else, so a sign-in token still valid after the deletion cannot
+ * bring the account back
+ */
+export const deletedIdentity = pgTable("deleted_identity", {
+  identityHash: text("identity_hash").primaryKey(),
+  deletedAt: timestamp("deleted_at", { withTimezone: true })
+    .defaultNow()
+    .notNull(),
+});
 
 export const syncCursors = pgTable(
   "sync_cursors",

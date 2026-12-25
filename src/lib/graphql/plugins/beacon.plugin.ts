@@ -11,7 +11,7 @@ import {
   parseCursor,
   parseTimestamp,
 } from "../../sync/memorySync";
-import { syncWrite } from "../../sync/syncWrite";
+import { SYNC_SETTLE_SECONDS, syncWrite } from "../../sync/syncWrite";
 import type { Observer } from "../context";
 
 const SYNC_PAGE_SIZE = 100;
@@ -22,15 +22,6 @@ const SYNC_PAGE_SIZE = 100;
  * limit (see `syncWrite`)
  */
 const MAX_PUSH_SIZE = 200;
-
-/**
- * How long a change waits before `memoriesSince` hands it out, as a margin.
- * The cursor is already safe without it: every write stamps `changedAt`
- * while it holds its user's lock (see `syncWrite`), which it keeps until it
- * commits, so a user's changes commit in the order of their stamps and no
- * change can become visible behind a cursor that already passed it
- */
-const SYNC_SETTLE_SECONDS = 10;
 
 type Db = Grafast.Context["db"];
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
@@ -92,11 +83,15 @@ const emitDeleted = (userId: string, memory: Deleted) => {
 const tombstoneFields = () => {
   const now = new Date();
   return {
+    category: "general",
     content: "",
     contentHash: null,
     tags: "[]",
+    pinned: false,
+    accessCount: 0,
     sourceSessionId: null,
     sourceChannel: null,
+    originDeviceId: null,
     deletedAt: now,
     updatedAt: now,
     changedAt: writeTime(),

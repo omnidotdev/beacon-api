@@ -7,13 +7,20 @@
 
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { createHmac } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/node-postgres";
 import { migrate } from "drizzle-orm/node-postgres/migrator";
 import { Pool } from "pg";
-
 import * as schema from "../db/schema";
-import { memories, syncCursors, userPreferences, users } from "../db/schema";
+import {
+  deletedIdentity,
+  memories,
+  syncCursors,
+  userPreferences,
+  users,
+} from "../db/schema";
+import { findOrCreateUser } from "../graphql/context";
+import { syncWrite } from "../sync/syncWrite";
 import { createIdpWebhook } from "./idpWebhook";
 
 const databaseUrl = process.env.TEST_DATABASE_URL;
@@ -75,11 +82,15 @@ describe.skipIf(!databaseUrl)("account deletion webhook", () => {
   /** Deliver `event` as Vortex does, signed with `secret` */
   const deliver = (
     event: unknown,
-    { secret = SECRET, configured = SECRET } = {},
+    {
+      secret = SECRET,
+      configured = SECRET,
+      timeoutMs,
+    }: { secret?: string; configured?: string; timeoutMs?: number } = {},
   ) => {
     const body = JSON.stringify(event);
     const signature = createHmac("sha256", secret).update(body).digest("hex");
-    return createIdpWebhook({ db, secret: configured }).handle(
+    return createIdpWebhook({ db, secret: configured, timeoutMs }).handle(
       new Request("http://localhost/webhooks/idp", {
         method: "POST",
         headers: {
@@ -171,5 +182,79 @@ describe.skipIf(!databaseUrl)("account deletion webhook", () => {
     }
     const keyed = rows.map((row) => row.table).sort();
     expect(keyed).toEqual(["memories", "sync_cursors", "user_preferences"]);
+  });
+
+  test("a deleted account cannot come back with a token still valid", async () => {
+    const gone = await seedAccount();
+    const sub = gone.identityProviderId;
+    await deliver({ eventType: "user.deleted", userId: sub });
+
+    // A request signed in as the deleted account creates nothing
+    expect(
+      await findOrCreateUser(db, { sub, email: "gone@example.com" }),
+    ).toBeUndefined();
+    expect(await left(gone.id)).toEqual(nothing);
+    expect(
+      await db.select().from(users).where(eq(users.identityProviderId, sub)),
+    ).toEqual([]);
+    // Only a hash of the account's id is kept
+    const recorded = await db.select().from(deletedIdentity);
+    expect(recorded.map((row) => row.identityHash)).not.toContain(sub);
+
+    // So is an account deleted before this API ever saw it
+    const unseen = crypto.randomUUID();
+    await deliver({ eventType: "user.deleted", userId: unseen });
+    expect(await findOrCreateUser(db, { sub: unseen })).toBeUndefined();
+
+    // Any other account still signs up and signs in
+    const fresh = crypto.randomUUID();
+    const created = await findOrCreateUser(db, { sub: fresh });
+    expect(created?.identityProviderId).toBe(fresh);
+    expect((await findOrCreateUser(db, { sub: fresh }))?.id).toBe(created?.id);
+  });
+
+  /** Hold `userId`'s sync lock for 1.5s, resolving once it is held */
+  const holdLock = async (userId: string) => {
+    let locked: () => void = () => {};
+    const holding = new Promise<void>((resolve) => {
+      locked = resolve;
+    });
+    const held = syncWrite(db, userId, async (tx) => {
+      locked();
+      await tx.execute(sql`SELECT pg_sleep(1.5)`);
+    });
+    await holding;
+    // Wrapped, so awaiting this waits for the lock, not the whole write
+    return { held };
+  };
+
+  test("a deletion waits for a sync write the account has in flight", async () => {
+    const gone = await seedAccount();
+    const { held } = await holdLock(gone.id);
+    const started = Date.now();
+    const response = await deliver({
+      eventType: "user.deleted",
+      userId: gone.identityProviderId,
+    });
+    expect(Date.now() - started).toBeGreaterThan(1000);
+    expect(response.status).toBe(200);
+    await held;
+    expect(await left(gone.id)).toEqual(nothing);
+  });
+
+  test("a deletion that cannot get the account's lock fails so Vortex retries it", async () => {
+    const account = await seedAccount();
+    const event = {
+      eventType: "user.deleted",
+      userId: account.identityProviderId,
+    };
+    const { held } = await holdLock(account.id);
+    expect((await deliver(event, { timeoutMs: 300 })).status).toBe(500);
+    await held;
+    expect(await left(account.id)).toEqual(everything);
+
+    // The retry goes through
+    expect((await deliver(event)).status).toBe(200);
+    expect(await left(account.id)).toEqual(nothing);
   });
 });

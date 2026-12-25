@@ -5,6 +5,7 @@ import { Elysia } from "elysia";
 import type { db as appDb } from "../db";
 import { users } from "../db/schema";
 import { syncWrite } from "../sync/syncWrite";
+import { lockIdentity, recordDeletedIdentity } from "./deletedIdentity";
 
 type Db = typeof appDb;
 
@@ -26,20 +27,35 @@ const verifySignature = (
  * Delete everything Beacon's API keeps for the Gatekeeper account
  * `identityProviderId`: its user row, and with it (by cascade) its memories,
  * preferences and sync cursors. Taken under the user's sync lock, so a push
- * in flight finishes first. Deleting an account that is already gone does
- * nothing
+ * in flight finishes first, and recorded as a deleted identity in the same
+ * transaction, so a sign-in token still valid afterwards cannot create the
+ * user again. Deleting an account that is already gone only records it
  */
 const deleteAccount = async (
   db: Db,
   identityProviderId: string,
+  timeoutMs?: number,
 ): Promise<boolean> => {
   const [user] = await db
     .select({ id: users.id })
     .from(users)
     .where(eq(users.identityProviderId, identityProviderId));
-  if (!user) return false;
-  await syncWrite(db, user.id, (tx) =>
-    tx.delete(users).where(eq(users.id, user.id)),
+  if (!user) {
+    await db.transaction(async (tx) => {
+      await lockIdentity(tx, identityProviderId);
+      await recordDeletedIdentity(tx, identityProviderId);
+    });
+    return false;
+  }
+  await syncWrite(
+    db,
+    user.id,
+    async (tx) => {
+      await lockIdentity(tx, identityProviderId);
+      await recordDeletedIdentity(tx, identityProviderId);
+      await tx.delete(users).where(eq(users.id, user.id));
+    },
+    timeoutMs,
   );
   return true;
 };
@@ -48,6 +64,8 @@ interface IdpWebhookDeps {
   db: Db;
   /** The secret Vortex signs deliveries with; unset refuses every delivery */
   secret: string | undefined;
+  /** The deletion's time limit, as a sync write's (defaults to `syncWrite`'s) */
+  timeoutMs?: number;
 }
 
 /**
@@ -60,7 +78,7 @@ interface IdpWebhookDeps {
  * are a 401, an unset secret a 503 (never processed unverified), and a
  * failed deletion a 500 so Vortex retries it
  */
-export const createIdpWebhook = ({ db, secret }: IdpWebhookDeps) =>
+export const createIdpWebhook = ({ db, secret, timeoutMs }: IdpWebhookDeps) =>
   new Elysia({ name: "idp-webhook" }).post(
     "/webhooks/idp",
     async ({ request, status }) => {
@@ -84,7 +102,7 @@ export const createIdpWebhook = ({ db, secret }: IdpWebhookDeps) =>
       }
 
       try {
-        const deleted = await deleteAccount(db, userId);
+        const deleted = await deleteAccount(db, userId, timeoutMs);
         console.log(
           deleted
             ? `[IDP Webhook] user.deleted for ${userId}: deleted the account's data`

@@ -205,18 +205,43 @@ describe.skipIf(!databaseUrl)("memory sync against Postgres", () => {
 
   test("a delete keeps nothing of the memory and an old copy cannot bring it back", async () => {
     await gql(PUSH, {
-      input: [memory("mem_gone", "Very private", "2026-12-03 10:00:00")],
+      input: [
+        {
+          ...memory("mem_gone", "Very private", "2026-12-03 10:00:00"),
+          category: "preference",
+          pinned: true,
+          accessCount: 5,
+          sourceSessionId: "session-1",
+          sourceChannel: "web",
+          originDeviceId: "device-1",
+        },
+      ],
     });
+    const live = await stored("mem_gone");
     await gql(PUSH, {
       input: [pushedDelete("mem_gone", "2026-12-03 11:00:00")],
     });
 
     // Only its ids and times are left, nothing from its content
     const tombstone = await stored("mem_gone");
-    expect(tombstone?.deletedAt).not.toBeNull();
-    expect(tombstone?.content).toBe("");
-    expect(tombstone?.contentHash).toBeNull();
-    expect(tombstone?.tags).toBe("[]");
+    expect(tombstone).toEqual({
+      id: live?.id ?? "",
+      gatewayMemoryId: "mem_gone",
+      userId,
+      category: "general",
+      content: "",
+      contentHash: null,
+      tags: "[]",
+      pinned: false,
+      accessCount: 0,
+      sourceSessionId: null,
+      sourceChannel: null,
+      originDeviceId: null,
+      createdAt: live?.createdAt ?? new Date(0),
+      updatedAt: expect.any(Date),
+      deletedAt: expect.any(Date),
+      changedAt: expect.any(Date),
+    });
 
     // A device that missed the delete pushes its copy again, even newer
     const { pushMemories } = await gql(PUSH, {
