@@ -41,9 +41,12 @@ interface IdpWebhookDeps {
 export const createIdpWebhook = ({ db, secret, timeoutMs }: IdpWebhookDeps) =>
   new Elysia({ name: "idp-webhook" }).post(
     "/webhooks/idp",
-    async ({ request, status }) => {
+    async ({ body: rawBody, request, status }) => {
       if (!secret) return status(503, { error: "Not configured" });
-      const body = await request.text();
+      // The signature covers the raw bytes, so take the body as text: a
+      // global plugin (the rate limiter) consumes the request stream, so
+      // `request.text()` here fails with "Body already used"
+      const body = typeof rawBody === "string" ? rawBody : "";
       const signature = request.headers.get("x-idp-signature");
       if (!signature || !verifySignature(body, signature, secret)) {
         return status(401, { error: "Invalid signature" });
@@ -77,4 +80,5 @@ export const createIdpWebhook = ({ db, secret, timeoutMs }: IdpWebhookDeps) =>
         return status(500, { error: "Internal Server Error" });
       }
     },
+    { parse: "text" },
   );
