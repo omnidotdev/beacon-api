@@ -23,13 +23,19 @@ import type { Observer } from "../context";
 
 const SYNC_PAGE_SIZE = 100;
 
-/** The most memories one push may carry */
-const MAX_PUSH_SIZE = 500;
+/**
+ * The most memories one push may carry: what the gateway sends a request,
+ * and few enough that a push's lookups fit well inside a sync write's time
+ * limit (see `syncWrite`)
+ */
+const MAX_PUSH_SIZE = 200;
 
 /**
- * How long a change waits before `memoriesSince` hands it out. A push writes
- * `changedAt` before its transaction commits, so a younger change could still
- * become visible behind a cursor that already passed it
+ * How long a change waits before `memoriesSince` hands it out, as a margin.
+ * The cursor is already safe without it: every write stamps `changedAt`
+ * while it holds its user's lock (see `syncWrite`), which it keeps until it
+ * commits, so a user's changes commit in the order of their stamps and no
+ * change can become visible behind a cursor that already passed it
  */
 const SYNC_SETTLE_SECONDS = 10;
 
@@ -617,15 +623,34 @@ const BeaconPlugin = extendSchema({
                         userId,
                         item.gatewayMemoryId,
                       )) ?? (await findLiveByContent(tx, userId, contentHash));
-                    if (winner) {
-                      await recordAlias(tx, winner, item.gatewayMemoryId);
+                    // The user's lock keeps every other write out, so the
+                    // row the insert ran into is still here
+                    if (!winner) {
+                      throw new Error(
+                        `Memory ${item.gatewayMemoryId} conflicts with a memory that cannot be found`,
+                      );
                     }
+                    await recordAlias(tx, winner, item.gatewayMemoryId);
                     place(item.gatewayMemoryId, winner);
                     duplicates++;
                     break;
                   }
                   case "delete": {
                     if (!existing) break;
+                    // Found through another id it merged into, with content
+                    // the target no longer has: the delete is for content
+                    // that has since merged away (an edit made it a copy of
+                    // the target), so the target stays
+                    const stale =
+                      byId === existing &&
+                      existing.gatewayMemoryId !== item.gatewayMemoryId &&
+                      item.contentHash !== undefined &&
+                      item.contentHash !== existing.contentHash;
+                    if (stale) {
+                      duplicates++;
+                      place(item.gatewayMemoryId, existing);
+                      break;
+                    }
                     // Stamped with the server's clock, so devices with a
                     // skewed clock still agree on when it was deleted
                     const [row] = await tx

@@ -481,12 +481,12 @@ describe.skipIf(!databaseUrl)("memory sync against Postgres", () => {
     }
   });
 
-  test("a push of more than 500 memories is refused whole", async () => {
-    const input = Array.from({ length: 501 }, (_, n) =>
+  test("a push of more than 200 memories is refused whole", async () => {
+    const input = Array.from({ length: 201 }, (_, n) =>
       memory(`mem_too_many_${n}`, `Too many ${n}`, "2026-12-16 10:00:00"),
     );
     const result = await execute(PUSH, { input });
-    expect(JSON.stringify(result.errors)).toContain("at most 500");
+    expect(JSON.stringify(result.errors)).toContain("at most 200");
     expect(await stored("mem_too_many_0")).toBeUndefined();
   });
 
@@ -672,8 +672,115 @@ describe.skipIf(!databaseUrl)("memory sync against Postgres", () => {
     ).toEqual({
       mem_merge_x2: target?.id,
     });
-    expect((await gql(DELETE, { id: "mem_merge_x" })).deleteMemory).toBe(true);
+    // A delete of x's old content, from a device that never saw the edit,
+    // is for content that merged away: y stays
+    await gql(PUSH, {
+      input: [
+        pushedDelete(
+          "mem_merge_x",
+          "2026-12-21 13:00:00",
+          await computeContentHash("Before"),
+        ),
+      ],
+    });
+    expect((await stored("mem_merge_y"))?.deletedAt).toBeNull();
+
+    // A delete of the content y has, by x, deletes it
+    await gql(PUSH, {
+      input: [
+        pushedDelete(
+          "mem_merge_x",
+          "2026-12-21 14:00:00",
+          await computeContentHash("Same now"),
+        ),
+      ],
+    });
     expect((await stored("mem_merge_y"))?.deletedAt).not.toBeNull();
+  });
+
+  test("a delete through a chain of merges keeps a memory whose content moved on", async () => {
+    await gql(PUSH, {
+      input: [
+        memory("mem_chain_x", "Chain x", "2026-12-23 10:00:00"),
+        memory("mem_chain_y", "Chain y", "2026-12-23 10:00:00"),
+        memory("mem_chain_z", "Chain z", "2026-12-23 10:00:00"),
+      ],
+    });
+    // x is edited into y, then y into z
+    await gql(PUSH, {
+      input: [memory("mem_chain_x", "Chain y", "2026-12-23 11:00:00")],
+    });
+    await gql(PUSH, {
+      input: [memory("mem_chain_y", "Chain z", "2026-12-23 12:00:00")],
+    });
+    const z = await stored("mem_chain_z");
+    expect(
+      await pushIds([memory("mem_chain_x", "Chain z", "2026-12-23 12:00:00")]),
+    ).toEqual({ mem_chain_x: z?.id });
+
+    // A device that still has x's first content deletes it
+    await gql(PUSH, {
+      input: [
+        pushedDelete(
+          "mem_chain_x",
+          "2026-12-23 13:00:00",
+          await computeContentHash("Chain x"),
+        ),
+      ],
+    });
+    expect((await stored("mem_chain_z"))?.deletedAt).toBeNull();
+    expect((await stored("mem_chain_z"))?.content).toBe("Chain z");
+  });
+
+  test("a push of the most memories a push takes fits its time limit", async () => {
+    const input = Array.from({ length: 200 }, (_, n) =>
+      memory(`mem_full_${n}`, `Full ${n}`, "2026-12-24 10:00:00"),
+    );
+    expect((await gql(PUSH, { input })).pushMemories).toEqual({
+      pushed: 200,
+      updated: 0,
+      duplicates: 0,
+    });
+    // Edits, then deletes by hash under ids the server never saw: the most
+    // lookups a push makes
+    const edits = input.map((item, n) => ({
+      ...item,
+      content: `Full edited ${n}`,
+      updatedAt: "2026-12-24 11:00:00",
+    }));
+    expect((await gql(PUSH, { input: edits })).pushMemories).toEqual({
+      pushed: 0,
+      updated: 200,
+      duplicates: 0,
+    });
+    const deletes = await Promise.all(
+      edits.map(async (item, n) =>
+        pushedDelete(
+          `mem_full_other_${n}`,
+          "2026-12-24 12:00:00",
+          await computeContentHash(item.content),
+        ),
+      ),
+    );
+    expect((await gql(PUSH, { input: deletes })).pushMemories).toEqual({
+      pushed: 0,
+      updated: 200,
+      duplicates: 0,
+    });
+  });
+
+  test("one user's held sync write does not hold up another user's", async () => {
+    const started = Date.now();
+    const held = syncWrite(db, userId, async (tx) => {
+      await tx.execute(sql`SELECT pg_sleep(1.5)`);
+    });
+    await gql(
+      PUSH,
+      { input: [memory("mem_not_held", "Not held", "2026-12-24 10:00:00")] },
+      otherUserId,
+    );
+    expect(Date.now() - started).toBeLessThan(1000);
+    await held;
   });
 
   test("a delete sent in a push announces the deleted memory", async () => {
