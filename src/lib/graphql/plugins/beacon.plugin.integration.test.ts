@@ -112,7 +112,7 @@ describe.skipIf(!databaseUrl)("memory sync against Postgres", () => {
     pushMemories(input: $input) { pushed updated duplicates }
   }`;
   const PUSH_IDS = `mutation PushMemories($input: [PushMemoryInput!]!) {
-    pushMemories(input: $input) { memories { gatewayMemoryId id } }
+    pushMemories(input: $input) { memories { gatewayMemoryId id deleted } }
   }`;
   const DELETE = `mutation Delete($id: String!) {
     deleteMemory(gatewayMemoryId: $id)
@@ -160,14 +160,20 @@ describe.skipIf(!databaseUrl)("memory sync against Postgres", () => {
   };
 
   /** Where a push of `input` put each memory, by the id it was sent under */
-  const pushIds = async (input: unknown[]) => {
+  const pushPlaced = async (input: unknown[]) => {
     const data = (await gql(PUSH_IDS, { input })) as {
-      pushMemories: { memories: { gatewayMemoryId: string; id: string }[] };
+      pushMemories: {
+        memories: { gatewayMemoryId: string; id: string; deleted: boolean }[];
+      };
     };
-    return Object.fromEntries(
-      data.pushMemories.memories.map((m) => [m.gatewayMemoryId, m.id]),
-    );
+    return data.pushMemories.memories;
   };
+
+  /** The id a push of `input` put each memory under, by the id it was sent as */
+  const pushIds = async (input: unknown[]) =>
+    Object.fromEntries(
+      (await pushPlaced(input)).map((m) => [m.gatewayMemoryId, m.id]),
+    );
 
   /** A delete of gateway memory `id` as a gateway pushes it, with no content */
   const pushedDelete = (id: string, at: string, contentHash?: string) => ({
@@ -809,5 +815,80 @@ describe.skipIf(!databaseUrl)("memory sync against Postgres", () => {
     } finally {
       emit.mockRestore();
     }
+  });
+  test("a merged copy edited and then deleted before a push deletes the memory", async () => {
+    await gql(PUSH, {
+      input: [memory("mem_edit_del_m", "Merged copy", "2026-12-24 10:00:00")],
+    });
+    // Another device's copy merges into it
+    await gql(PUSH, {
+      input: [memory("mem_edit_del_a1", "Merged copy", "2026-12-24 10:00:00")],
+    });
+    // That device edits its copy, then deletes it, before its next push:
+    // the delete carries the hash of the edit, which the server never saw
+    await gql(PUSH, {
+      input: [
+        pushedDelete(
+          "mem_edit_del_a1",
+          "2026-12-24 11:00:00",
+          await computeContentHash("Edited, never pushed"),
+        ),
+      ],
+    });
+    const row = await stored("mem_edit_del_m");
+    expect(row?.deletedAt).not.toBeNull();
+    expect(row?.content).toBe("");
+  });
+
+  test("a push answers whether each memory it names is deleted", async () => {
+    await gql(PUSH, {
+      input: [memory("mem_state_m", "State", "2026-12-24 10:00:00")],
+    });
+    const canonical = (await stored("mem_state_m"))?.id;
+    expect(
+      await pushPlaced([
+        memory("mem_state_a1", "State", "2026-12-24 10:00:00"),
+      ]),
+    ).toEqual([
+      { gatewayMemoryId: "mem_state_a1", id: canonical, deleted: false },
+    ]);
+    // Deleted elsewhere while the answer to a1's push was lost: its retry
+    // learns the memory is gone
+    await gql(DELETE, { id: "mem_state_m" });
+    expect(
+      await pushPlaced([
+        memory("mem_state_a1", "State", "2026-12-24 10:00:00"),
+      ]),
+    ).toEqual([
+      { gatewayMemoryId: "mem_state_a1", id: canonical, deleted: true },
+    ]);
+  });
+
+  test("a delete finds its memory by the cloud id the gateway knows", async () => {
+    await gql(PUSH, {
+      input: [memory("mem_by_cloud", "Changed since", "2026-12-24 10:00:00")],
+    });
+    const canonical = await stored("mem_by_cloud");
+    // A gateway id the server never saw, and content it does not have
+    const unknown = {
+      ...pushedDelete(
+        "mem_cloud_only",
+        "2026-12-24 11:00:00",
+        await computeContentHash("Something else"),
+      ),
+    };
+    // A cloud id that is not one of the server's is ignored
+    await gql(PUSH, { input: [{ ...unknown, cloudId: "not-a-uuid" }] });
+    expect((await stored("mem_by_cloud"))?.deletedAt).toBeNull();
+    // Another user's memory is never found by its id
+    await gql(
+      PUSH,
+      { input: [{ ...unknown, cloudId: canonical?.id }] },
+      otherUserId,
+    );
+    expect((await stored("mem_by_cloud"))?.deletedAt).toBeNull();
+
+    await gql(PUSH, { input: [{ ...unknown, cloudId: canonical?.id }] });
+    expect((await stored("mem_by_cloud"))?.deletedAt).not.toBeNull();
   });
 });

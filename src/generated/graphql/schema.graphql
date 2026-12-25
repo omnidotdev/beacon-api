@@ -123,6 +123,13 @@ input PushMemoryInput {
   live memories, whose hash the server computes
   """
   contentHash: String
+
+  """
+  For a delete, the id of the memory the server keeps it as, when the
+  gateway knows it, so a delete still finds that memory after its content
+  changed
+  """
+  cloudId: ID
   tags: String
   pinned: Boolean
   accessCount: Int
@@ -142,6 +149,11 @@ content
 type PushedMemory {
   gatewayMemoryId: String!
   id: ID!
+
+  """
+  Whether that memory is deleted, here or by an earlier push
+  """
+  deleted: Boolean!
 }
 
 type PushMemoriesResult {

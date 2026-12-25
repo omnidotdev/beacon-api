@@ -1,4 +1,4 @@
-import { and, eq, isNull, ne, sql } from "drizzle-orm";
+import { and, eq, isNotNull, isNull, ne, sql } from "drizzle-orm";
 import type { FieldArgs, Step } from "postgraphile/grafast";
 import { context, lambda, object } from "postgraphile/grafast";
 import { extendSchema, gql } from "postgraphile/utils";
@@ -47,6 +47,7 @@ interface PushMemoryInput {
   category: string;
   content: string;
   contentHash?: string;
+  cloudId?: string;
   tags?: string;
   pinned?: boolean;
   accessCount?: number;
@@ -150,6 +151,46 @@ const findByGatewayId = async (
     )
     .for("update");
   return aliased?.memory ?? own;
+};
+
+/** A memory id as the server writes them */
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** `userId`'s memory `id`, tombstone included, locked */
+const findById = async (
+  tx: Tx,
+  userId: string,
+  id: string | undefined,
+): Promise<Memory | undefined> => {
+  if (!id || !UUID.test(id)) return undefined;
+  const [row] = await tx
+    .select()
+    .from(memories)
+    .where(and(eq(memories.id, id), eq(memories.userId, userId)))
+    .for("update");
+  return row;
+};
+
+/**
+ * Whether `gatewayMemoryId` names a memory of its own that is now a
+ * tombstone: an edit merged it into another memory
+ */
+const hasOwnTombstone = async (
+  tx: Tx,
+  userId: string,
+  gatewayMemoryId: string,
+): Promise<boolean> => {
+  const [row] = await tx
+    .select({ id: memories.id })
+    .from(memories)
+    .where(
+      and(
+        eq(memories.userId, userId),
+        eq(memories.gatewayMemoryId, gatewayMemoryId),
+        isNotNull(memories.deletedAt),
+      ),
+    );
+  return row !== undefined;
 };
 
 /** `userId`'s live memory with `contentHash`, locked like `findByGatewayId` */
@@ -267,6 +308,12 @@ const BeaconPlugin = extendSchema({
       live memories, whose hash the server computes
       """
       contentHash: String
+      """
+      For a delete, the id of the memory the server keeps it as, when the
+      gateway knows it, so a delete still finds that memory after its content
+      changed
+      """
+      cloudId: ID
       tags: String
       pinned: Boolean
       accessCount: Int
@@ -286,6 +333,8 @@ const BeaconPlugin = extendSchema({
     type PushedMemory {
       gatewayMemoryId: String!
       id: ID!
+      "Whether that memory is deleted, here or by an earlier push"
+      deleted: Boolean!
     }
 
     type PushMemoriesResult {
@@ -546,13 +595,24 @@ const BeaconPlugin = extendSchema({
             let pushed = 0;
             let updated = 0;
             let duplicates = 0;
-            const placed: { gatewayMemoryId: string; id: string }[] = [];
+            const placed: {
+              gatewayMemoryId: string;
+              id: string;
+              deleted: boolean;
+            }[] = [];
             const deleted: Deleted[] = [];
             const place = (
               gatewayMemoryId: string,
-              memory?: { id: string },
+              memory?: { id: string; deletedAt?: Date | null },
+              isDeleted = Boolean(memory?.deletedAt),
             ) => {
-              if (memory) placed.push({ gatewayMemoryId, id: memory.id });
+              if (memory) {
+                placed.push({
+                  gatewayMemoryId,
+                  id: memory.id,
+                  deleted: isDeleted,
+                });
+              }
             };
 
             // One transaction, so a failed item leaves none of the push
@@ -575,17 +635,24 @@ const BeaconPlugin = extendSchema({
                   userId,
                   item.gatewayMemoryId,
                 );
+                // A delete may also name the memory the gateway knows it
+                // went into, which finds it after its content changed
+                const byCloudId =
+                  byId || !deletedAt
+                    ? undefined
+                    : await findById(tx, userId, item.cloudId);
                 const matchHash = deletedAt ? item.contentHash : contentHash;
                 const byContent =
-                  byId || !matchHash
+                  byId || byCloudId || !matchHash
                     ? undefined
                     : await findLiveByContent(tx, userId, matchHash);
-                const existing = byId ?? byContent;
+                const found = byCloudId ?? byContent;
+                const existing = byId ?? found;
                 // A copy that merges into another device's memory: that
                 // device's id stays the memory's, and this one becomes an
                 // alias, so this device's later deletes and edits find it
-                if (!byId && byContent) {
-                  await recordAlias(tx, byContent, item.gatewayMemoryId);
+                if (!byId && found) {
+                  await recordAlias(tx, found, item.gatewayMemoryId);
                 }
 
                 switch (decidePush(existing, { updatedAt, deletedAt })) {
@@ -612,7 +679,7 @@ const BeaconPlugin = extendSchema({
                       .returning({ id: memories.id });
                     if (row) {
                       pushed++;
-                      place(item.gatewayMemoryId, row);
+                      place(item.gatewayMemoryId, row, false);
                       break;
                     }
                     // Stored already under this push's content (a tombstone
@@ -637,15 +704,17 @@ const BeaconPlugin = extendSchema({
                   }
                   case "delete": {
                     if (!existing) break;
-                    // Found through another id it merged into, with content
-                    // the target no longer has: the delete is for content
-                    // that has since merged away (an edit made it a copy of
-                    // the target), so the target stays
+                    // An edit merged this id's own memory into the target
+                    // (its own row is a tombstone), and the delete carries
+                    // content the target does not have: it is for the
+                    // content that merged away, so the target stays. A copy
+                    // merged by a push has no row of its own, and its delete
+                    // always goes through, whatever it was edited to first
                     const stale =
-                      byId === existing &&
                       existing.gatewayMemoryId !== item.gatewayMemoryId &&
                       item.contentHash !== undefined &&
-                      item.contentHash !== existing.contentHash;
+                      item.contentHash !== existing.contentHash &&
+                      (await hasOwnTombstone(tx, userId, item.gatewayMemoryId));
                     if (stale) {
                       duplicates++;
                       place(item.gatewayMemoryId, existing);
@@ -665,7 +734,7 @@ const BeaconPlugin = extendSchema({
                       updated++;
                       deleted.push(row);
                     } else duplicates++;
-                    place(item.gatewayMemoryId, existing);
+                    place(item.gatewayMemoryId, existing, true);
                     break;
                   }
                   case "update": {
