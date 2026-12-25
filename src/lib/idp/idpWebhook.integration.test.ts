@@ -11,6 +11,7 @@ import { eq, sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/node-postgres";
 import { migrate } from "drizzle-orm/node-postgres/migrator";
 import { Pool } from "pg";
+import { computeContentHash } from "../crypto/hash";
 import * as schema from "../db/schema";
 import {
   deletedIdentity,
@@ -19,7 +20,7 @@ import {
   userPreferences,
   users,
 } from "../db/schema";
-import { findOrCreateUser } from "../graphql/context";
+import { createContext, findOrCreateUser } from "../graphql/context";
 import { syncWrite } from "../sync/syncWrite";
 import { createIdpWebhook } from "./idpWebhook";
 
@@ -211,6 +212,81 @@ describe.skipIf(!databaseUrl)("account deletion webhook", () => {
     const created = await findOrCreateUser(db, { sub: fresh });
     expect(created?.identityProviderId).toBe(fresh);
     expect((await findOrCreateUser(db, { sub: fresh }))?.id).toBe(created?.id);
+  });
+
+  test("a first sign-in racing the deletion leaves no user", async () => {
+    const sub = crypto.randomUUID();
+    let paused: () => void = () => {};
+    const pausing = new Promise<void>((resolve) => {
+      paused = resolve;
+    });
+    let resume: () => void = () => {};
+    const resumed = new Promise<void>((resolve) => {
+      resume = resolve;
+    });
+
+    // The sign-in has read no user and is about to create it
+    const signIn = findOrCreateUser(
+      db,
+      { sub },
+      {
+        beforeInsert: async () => {
+          paused();
+          await resumed;
+        },
+      },
+    );
+    await pausing;
+
+    // The deletion arrives meanwhile, and waits for the sign-in to commit
+    const deletion = deliver({ eventType: "user.deleted", userId: sub });
+    await Bun.sleep(300);
+    resume();
+
+    expect((await signIn)?.identityProviderId).toBe(sub);
+    expect((await deletion).status).toBe(200);
+    expect(
+      await db.select().from(users).where(eq(users.identityProviderId, sub)),
+    ).toEqual([]);
+    expect(await findOrCreateUser(db, { sub })).toBeUndefined();
+  });
+
+  /** A request signed in as `sub`, verified without Gatekeeper */
+  const signedIn = (sub: string) =>
+    createContext(
+      new Request("http://localhost/graphql", {
+        headers: { authorization: "Bearer token" },
+      }),
+      {
+        verify: async (token) =>
+          token === "token" ? { sub, iat: 0, exp: 0 } : null,
+        database: db,
+      },
+    );
+
+  test("a request signed in as a deleted account has no observer", async () => {
+    const kept = await seedAccount();
+    expect((await signedIn(kept.identityProviderId)).observer?.id).toBe(
+      kept.id,
+    );
+
+    const gone = await seedAccount();
+    await deliver({
+      eventType: "user.deleted",
+      userId: gone.identityProviderId,
+    });
+    expect((await signedIn(gone.identityProviderId)).observer).toBeNull();
+    expect(await left(gone.id)).toEqual(nothing);
+  });
+
+  test("a user left behind for a deleted account is deleted when it signs in", async () => {
+    const leftover = await seedAccount();
+    await db.insert(deletedIdentity).values({
+      identityHash: await computeContentHash(leftover.identityProviderId),
+    });
+
+    expect((await signedIn(leftover.identityProviderId)).observer).toBeNull();
+    expect(await left(leftover.id)).toEqual(nothing);
   });
 
   /** Hold `userId`'s sync lock for 1.5s, resolving once it is held */

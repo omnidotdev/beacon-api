@@ -20,7 +20,9 @@ export const WRITE_TIMEOUT_MS = 5000;
  * that order before the change commits, and never send it. Every write
  * commits within `WRITE_TIMEOUT_MS` of its stamp, so a wait longer than
  * that, plus time to commit, means a change is committed before any pull can
- * reach it
+ * reach it. The commit margin (see `syncWrite.test.ts`) assumes a commit is
+ * not held up by a stalled synchronous standby: the database hosts commit
+ * once any one standby confirms (`synchronous: any 1`)
  */
 export const SYNC_SETTLE_SECONDS = 10;
 
@@ -37,27 +39,53 @@ const LOCK_TIMEOUT_MS = 4000;
  *   its work then runs longer than `timeoutMs` (at most `WRITE_TIMEOUT_MS`,
  *   which keeps the pull's settle window safe; see `SYNC_SETTLE_SECONDS`)
  */
-export const syncWrite = async <
-  Tx extends { execute(query: SQL): Promise<unknown> },
-  R,
->(
+export const syncWrite = async <Tx extends Executes, R>(
   db: Transactional<Tx>,
   userId: string,
   work: (tx: Tx) => Promise<R>,
   timeoutMs = WRITE_TIMEOUT_MS,
-): Promise<R> => {
-  const total = Math.max(1, Math.min(WRITE_TIMEOUT_MS, Math.trunc(timeoutMs)));
-  const lock = Math.min(LOCK_TIMEOUT_MS, total);
-  return db.transaction(async (tx) => {
-    // SET takes no bind parameters; both values are integers from this file
-    await tx.execute(sql.raw(`SET LOCAL lock_timeout = '${lock}ms'`));
-    await tx.execute(
-      sql`SELECT pg_advisory_xact_lock(hashtextextended(${userId}, 0))`,
-    );
-    // Set once the lock is held, so the time spent waiting for it does not
-    // count against the work. A role or database default would start the
-    // timer at BEGIN instead, so none is set
-    await tx.execute(sql.raw(`SET LOCAL transaction_timeout = '${total}ms'`));
+): Promise<R> =>
+  db.transaction(async (tx) => {
+    await lockForSync(tx, userId, timeoutMs);
     return work(tx);
   });
+
+/** A transaction that runs raw statements */
+interface Executes {
+  execute(query: SQL): Promise<unknown>;
+}
+
+/** A sync write's time limit, and how long it waits for a lock */
+const limits = (timeoutMs: number) => {
+  const total = Math.max(1, Math.min(WRITE_TIMEOUT_MS, Math.trunc(timeoutMs)));
+  return { total, lock: Math.min(LOCK_TIMEOUT_MS, total) };
+};
+
+/**
+ * Make every lock `tx` waits for from now give up after a sync write's lock
+ * wait, for a write limited to `timeoutMs`
+ */
+export const setLockTimeout = (tx: Executes, timeoutMs = WRITE_TIMEOUT_MS) =>
+  // SET takes no bind parameters; the value is an integer from this file
+  tx.execute(sql.raw(`SET LOCAL lock_timeout = '${limits(timeoutMs).lock}ms'`));
+
+/**
+ * Turn `tx` into one of `userId`'s sync writes (see `syncWrite`): take the
+ * user's lock, then start the time limit
+ */
+export const lockForSync = async (
+  tx: Executes,
+  userId: string,
+  timeoutMs = WRITE_TIMEOUT_MS,
+) => {
+  await setLockTimeout(tx, timeoutMs);
+  await tx.execute(
+    sql`SELECT pg_advisory_xact_lock(hashtextextended(${userId}, 0))`,
+  );
+  // Set once the lock is held, so the time spent waiting for it does not
+  // count against the work. A role or database default would start the
+  // timer at BEGIN instead, so none is set
+  await tx.execute(
+    sql.raw(`SET LOCAL transaction_timeout = '${limits(timeoutMs).total}ms'`),
+  );
 };

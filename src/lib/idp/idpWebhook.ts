@@ -1,11 +1,8 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 
-import { eq } from "drizzle-orm";
 import { Elysia } from "elysia";
 import type { db as appDb } from "../db";
-import { users } from "../db/schema";
-import { syncWrite } from "../sync/syncWrite";
-import { lockIdentity, recordDeletedIdentity } from "./deletedIdentity";
+import { deleteAccount } from "./deletedIdentity";
 
 type Db = typeof appDb;
 
@@ -21,43 +18,6 @@ const verifySignature = (
   const expected = createHmac("sha256", secret).update(body).digest();
   const given = Buffer.from(signature, "hex");
   return given.length === expected.length && timingSafeEqual(given, expected);
-};
-
-/**
- * Delete everything Beacon's API keeps for the Gatekeeper account
- * `identityProviderId`: its user row, and with it (by cascade) its memories,
- * preferences and sync cursors. Taken under the user's sync lock, so a push
- * in flight finishes first, and recorded as a deleted identity in the same
- * transaction, so a sign-in token still valid afterwards cannot create the
- * user again. Deleting an account that is already gone only records it
- */
-const deleteAccount = async (
-  db: Db,
-  identityProviderId: string,
-  timeoutMs?: number,
-): Promise<boolean> => {
-  const [user] = await db
-    .select({ id: users.id })
-    .from(users)
-    .where(eq(users.identityProviderId, identityProviderId));
-  if (!user) {
-    await db.transaction(async (tx) => {
-      await lockIdentity(tx, identityProviderId);
-      await recordDeletedIdentity(tx, identityProviderId);
-    });
-    return false;
-  }
-  await syncWrite(
-    db,
-    user.id,
-    async (tx) => {
-      await lockIdentity(tx, identityProviderId);
-      await recordDeletedIdentity(tx, identityProviderId);
-      await tx.delete(users).where(eq(users.id, user.id));
-    },
-    timeoutMs,
-  );
-  return true;
 };
 
 interface IdpWebhookDeps {
