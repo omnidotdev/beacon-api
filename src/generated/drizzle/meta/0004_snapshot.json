@@ -1,5 +1,5 @@
 {
-  "id": "836dc1eb-243d-4efa-9bf2-934975ac4446",
+  "id": "d9432647-ead4-4607-ab17-2bfebfeaad0c",
   "prevId": "aaa4e8d8-661e-433e-b462-0074b104375b",
   "version": "7",
   "dialect": "postgresql",
@@ -135,7 +135,7 @@
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": true,
-          "default": "date_trunc('milliseconds', now())"
+          "default": "date_trunc('milliseconds', clock_timestamp())"
         }
       },
       "indexes": {

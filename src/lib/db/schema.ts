@@ -70,7 +70,7 @@ export const memories = pgTable(
     // and decides which edit wins. Stored to the millisecond, the precision
     // of the pull cursor
     changedAt: timestamp("changed_at", { withTimezone: true })
-      .default(sql`date_trunc('milliseconds', now())`)
+      .default(sql`date_trunc('milliseconds', clock_timestamp())`)
       .notNull(),
   },
   (table) => [
