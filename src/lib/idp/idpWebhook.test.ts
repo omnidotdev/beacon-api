@@ -1,7 +1,7 @@
 /**
  * The identity webhook mounted the way the server mounts it, behind the
- * global rate limiter, so the raw body it verifies is read from a request
- * another plugin has already handled
+ * global rate limiter, whose hook makes Elysia parse the body before the
+ * route runs
  */
 
 import { describe, expect, test } from "bun:test";
@@ -17,12 +17,16 @@ const app = () =>
     .use(globalRateLimit())
     .use(createIdpWebhook({ db: {} as never, secret: SECRET }));
 
-const deliver = (body: string, signature?: string) =>
+const deliver = (
+  body: string,
+  signature?: string,
+  contentType: string | null = "application/json",
+) =>
   app().handle(
     new Request("http://localhost/webhooks/idp", {
       method: "POST",
       headers: {
-        "content-type": "application/json",
+        ...(contentType ? { "content-type": contentType } : {}),
         ...(signature ? { "x-idp-signature": signature } : {}),
       },
       body,
@@ -43,6 +47,12 @@ describe("identity webhook behind the rate limiter", () => {
     const response = await deliver(body, sign(body));
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({ received: true });
+  });
+
+  test("verifies a delivery with no content type", async () => {
+    const body = '{"eventType":"user.updated"}';
+    const response = await deliver(body, sign(body), null);
+    expect(response.status).toBe(200);
   });
 
   test("refuses a signature over different bytes", async () => {

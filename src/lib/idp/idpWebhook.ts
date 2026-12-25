@@ -43,9 +43,9 @@ export const createIdpWebhook = ({ db, secret, timeoutMs }: IdpWebhookDeps) =>
     "/webhooks/idp",
     async ({ body: rawBody, request, status }) => {
       if (!secret) return status(503, { error: "Not configured" });
-      // The signature covers the raw bytes, so take the body as text: a
-      // global plugin (the rate limiter) consumes the request stream, so
-      // `request.text()` here fails with "Body already used"
+      // The signature covers the raw bytes, so take the body as text: the
+      // global rate limiter's hook makes Elysia parse a JSON body before this
+      // runs, after which `request.text()` fails with "Body already used"
       const body = typeof rawBody === "string" ? rawBody : "";
       const signature = request.headers.get("x-idp-signature");
       if (!signature || !verifySignature(body, signature, secret)) {
