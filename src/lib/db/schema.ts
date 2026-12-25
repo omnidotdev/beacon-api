@@ -1,3 +1,4 @@
+import { sql } from "drizzle-orm";
 import {
   boolean,
   index,
@@ -63,9 +64,10 @@ export const memories = pgTable(
     // When the server last wrote this row, by its own clock. `memoriesSince`
     // pages by it, so a device with a skewed clock cannot hide its changes
     // behind another device's cursor. `updatedAt` stays the device's time
-    // and decides which edit wins
+    // and decides which edit wins. Stored to the millisecond, the precision
+    // of the pull cursor
     changedAt: timestamp("changed_at", { withTimezone: true })
-      .defaultNow()
+      .default(sql`date_trunc('milliseconds', now())`)
       .notNull(),
   },
   (table) => [
@@ -108,6 +110,8 @@ export const memoryAlias = pgTable(
       table.userId,
       table.gatewayMemoryId,
     ),
+    // An edit that merges a memory into another moves its aliases by it
+    index("memory_alias_memory_id").on(table.memoryId),
   ],
 );
 

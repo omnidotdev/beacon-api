@@ -35,7 +35,7 @@ jobs:
     services:
       # An empty database for the memory sync integration tests
       postgres:
-        image: postgres:17-alpine
+        image: postgres:18-alpine
         env:
           POSTGRES_PASSWORD: test
           POSTGRES_DB: beacon_test

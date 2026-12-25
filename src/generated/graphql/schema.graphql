@@ -134,8 +134,24 @@ input PushMemoryInput {
   deletedAt: String
 }
 
+"""
+Where a pushed memory went: the id of the memory the server keeps it as,
+which is another memory's when the push merged it into one with the same
+content
+"""
+type PushedMemory {
+  gatewayMemoryId: String!
+  id: ID!
+}
+
 type PushMemoriesResult {
   pushed: Int!
   updated: Int!
   duplicates: Int!
+
+  """
+  Each pushed memory the server holds, by the id the push sent. A delete
+  of a memory the server never had is left out
+  """
+  memories: [PushedMemory!]!
 }

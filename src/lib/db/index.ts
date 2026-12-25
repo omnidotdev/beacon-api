@@ -21,6 +21,16 @@ pgPool.on("error", (err) => {
   console.warn("pg pool idle client error:", err.message);
 });
 
+// A checked-out client has no pool listener, so its connection ending (a sync
+// write past its `transaction_timeout`, a backend restart) would throw from
+// the client and crash the process. Its query still fails, and the pool drops
+// the client when it is released
+pgPool.on("connect", (client) => {
+  client.on("error", (err) => {
+    console.warn("pg client error:", err.message);
+  });
+});
+
 export const db = drizzle(pgPool, { schema });
 
 export * from "./schema";

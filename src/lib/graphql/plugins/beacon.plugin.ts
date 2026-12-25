@@ -18,6 +18,7 @@ import {
   parseTimestamp,
   tombstoneHash,
 } from "../../sync/memorySync";
+import { syncWrite } from "../../sync/syncWrite";
 import type { Observer } from "../context";
 
 const SYNC_PAGE_SIZE = 100;
@@ -58,8 +59,33 @@ const requireTimestamp = (value: string, field: string): Date => {
   return date;
 };
 
-/** The server's clock at the moment of a write, for `changedAt` */
-const writeTime = () => sql`clock_timestamp()`;
+/**
+ * The server's clock at the moment of a write, for `changedAt`, to the
+ * millisecond the pull cursor holds, so the pull can page by the column as
+ * stored and use its index
+ */
+const writeTime = () => sql`date_trunc('milliseconds', clock_timestamp())`;
+
+/** A memory a write tombstoned, for its `beacon.memory.deleted` event */
+interface Deleted {
+  id: string;
+  gatewayMemoryId: string;
+}
+
+/** Tell listeners `userId` deleted `memory`, by its canonical ids */
+const emitDeleted = (userId: string, memory: Deleted) => {
+  events
+    .emit({
+      type: "beacon.memory.deleted",
+      data: {
+        userId,
+        memoryId: memory.id,
+        gatewayMemoryId: memory.gatewayMemoryId,
+      },
+      subject: userId,
+    })
+    .catch((err) => console.warn("[beacon] Event emit failed", err));
+};
 
 /**
  * The fields a tombstone keeps: enough for every device to apply the delete,
@@ -82,8 +108,10 @@ const tombstoneFields = (memoryId: string) => {
 /**
  * The memory `userId`'s gateway knows as `gatewayMemoryId`, tombstone
  * included: the memory it created, or one its push merged into (see
- * `memoryAlias`). Locked until the transaction ends, so a concurrent delete
- * or edit of the same memory waits its turn
+ * `memoryAlias`). A live memory under the id comes first, then one it merged
+ * into, then its own tombstone: an edit that merged into another memory
+ * leaves both, and the id now means the memory it merged into. Locked until
+ * the transaction ends
  */
 const findByGatewayId = async (
   tx: Tx,
@@ -100,7 +128,7 @@ const findByGatewayId = async (
       ),
     )
     .for("update");
-  if (own) return own;
+  if (own && !own.deletedAt) return own;
   const [aliased] = await tx
     .select({ memory: memories })
     .from(memoryAlias)
@@ -115,7 +143,7 @@ const findByGatewayId = async (
       ),
     )
     .for("update");
-  return aliased?.memory;
+  return aliased?.memory ?? own;
 };
 
 /** `userId`'s live memory with `contentHash`, locked like `findByGatewayId` */
@@ -244,10 +272,25 @@ const BeaconPlugin = extendSchema({
       deletedAt: String
     }
 
+    """
+    Where a pushed memory went: the id of the memory the server keeps it as,
+    which is another memory's when the push merged it into one with the same
+    content
+    """
+    type PushedMemory {
+      gatewayMemoryId: String!
+      id: ID!
+    }
+
     type PushMemoriesResult {
       pushed: Int!
       updated: Int!
       duplicates: Int!
+      """
+      Each pushed memory the server holds, by the id the push sent. A delete
+      of a memory the server never had is left out
+      """
+      memories: [PushedMemory!]!
     }
 
     extend type Query {
@@ -348,9 +391,9 @@ const BeaconPlugin = extendSchema({
 
             // Pages run in (changedAt, id) order, by the server's clock, so a
             // page always moves the cursor, even past many memories changed
-            // in the same millisecond. The cursor holds milliseconds, so
-            // compare at that precision
-            const changedAt = sql`date_trunc('milliseconds', ${memories.changedAt})`;
+            // in the same millisecond. Writes store `changedAt` to the
+            // millisecond the cursor holds
+            const changedAt = memories.changedAt;
             const settled = sql`${memories.changedAt} <= now() - make_interval(secs => ${SYNC_SETTLE_SECONDS})`;
             const startAt = sql`${start.updatedAt.toISOString()}::timestamptz`;
             const after = start.id
@@ -497,10 +540,18 @@ const BeaconPlugin = extendSchema({
             let pushed = 0;
             let updated = 0;
             let duplicates = 0;
+            const placed: { gatewayMemoryId: string; id: string }[] = [];
+            const deleted: Deleted[] = [];
+            const place = (
+              gatewayMemoryId: string,
+              memory?: { id: string },
+            ) => {
+              if (memory) placed.push({ gatewayMemoryId, id: memory.id });
+            };
 
             // One transaction, so a failed item leaves none of the push
             // applied and the gateway can send it all again
-            await db.transaction(async (tx) => {
+            await syncWrite(db, userId, async (tx) => {
               for (const item of input) {
                 const updatedAt = requireTimestamp(item.updatedAt, "updatedAt");
                 const createdAt = requireTimestamp(item.createdAt, "createdAt");
@@ -555,9 +606,11 @@ const BeaconPlugin = extendSchema({
                       .returning({ id: memories.id });
                     if (row) {
                       pushed++;
+                      place(item.gatewayMemoryId, row);
                       break;
                     }
-                    // A concurrent push stored it first: merge into that one
+                    // Stored already under this push's content (a tombstone
+                    // keeps none, so this is a live memory): merge into it
                     const winner =
                       (await findByGatewayId(
                         tx,
@@ -567,6 +620,7 @@ const BeaconPlugin = extendSchema({
                     if (winner) {
                       await recordAlias(tx, winner, item.gatewayMemoryId);
                     }
+                    place(item.gatewayMemoryId, winner);
                     duplicates++;
                     break;
                   }
@@ -578,9 +632,15 @@ const BeaconPlugin = extendSchema({
                       .update(memories)
                       .set(tombstoneFields(existing.id))
                       .where(liveRow(userId, existing.id))
-                      .returning({ id: memories.id });
-                    if (row) updated++;
-                    else duplicates++;
+                      .returning({
+                        id: memories.id,
+                        gatewayMemoryId: memories.gatewayMemoryId,
+                      });
+                    if (row) {
+                      updated++;
+                      deleted.push(row);
+                    } else duplicates++;
+                    place(item.gatewayMemoryId, existing);
                     break;
                   }
                   case "update": {
@@ -590,17 +650,45 @@ const BeaconPlugin = extendSchema({
                       contentHash === existing.contentHash
                         ? []
                         : await tx
-                            .select({ id: memories.id })
+                            .select()
                             .from(memories)
                             .where(
                               and(
                                 eq(memories.userId, userId),
                                 eq(memories.contentHash, contentHash),
                                 ne(memories.id, existing.id),
+                                isNull(memories.deletedAt),
                               ),
-                            );
+                            )
+                            .for("update");
                     if (taken) {
-                      duplicates++;
+                      // The edit made it a copy of that memory: merge into
+                      // it. The edited memory becomes a tombstone, and every
+                      // id it was known by now means the one it merged into
+                      const [gone] = await tx
+                        .update(memories)
+                        .set(tombstoneFields(existing.id))
+                        .where(liveRow(userId, existing.id))
+                        .returning({
+                          id: memories.id,
+                          gatewayMemoryId: memories.gatewayMemoryId,
+                        });
+                      if (gone) {
+                        deleted.push(gone);
+                        await tx
+                          .update(memoryAlias)
+                          .set({ memoryId: taken.id })
+                          .where(
+                            and(
+                              eq(memoryAlias.userId, userId),
+                              eq(memoryAlias.memoryId, existing.id),
+                            ),
+                          );
+                        await recordAlias(tx, taken, existing.gatewayMemoryId);
+                        await recordAlias(tx, taken, item.gatewayMemoryId);
+                        updated++;
+                      } else duplicates++;
+                      place(item.gatewayMemoryId, taken);
                       break;
                     }
                     const [row] = await tx
@@ -631,6 +719,7 @@ const BeaconPlugin = extendSchema({
                       .returning({ id: memories.id });
                     if (row) updated++;
                     else duplicates++;
+                    place(item.gatewayMemoryId, existing);
                     break;
                   }
                   case "keep": {
@@ -648,10 +737,12 @@ const BeaconPlugin = extendSchema({
                         .set({ accessCount: maxAccess, changedAt: writeTime() })
                         .where(liveRow(userId, existing.id));
                     }
+                    place(item.gatewayMemoryId, existing);
                     duplicates++;
                     break;
                   }
                   case "skip": {
+                    place(item.gatewayMemoryId, existing);
                     duplicates++;
                     break;
                   }
@@ -659,6 +750,7 @@ const BeaconPlugin = extendSchema({
               }
             });
 
+            for (const memory of deleted) emitDeleted(userId, memory);
             events
               .emit({
                 type: "beacon.memories.synced",
@@ -667,7 +759,7 @@ const BeaconPlugin = extendSchema({
               })
               .catch((err) => console.warn("[beacon] Event emit failed", err));
 
-            return { pushed, updated, duplicates };
+            return { pushed, updated, duplicates, memories: placed };
           },
         ),
 
@@ -689,7 +781,7 @@ const BeaconPlugin = extendSchema({
           }) => {
             if (!observer) throw new Error("Unauthorized");
             const userId = observer.id;
-            const outcome = await db.transaction(async (tx) => {
+            const outcome = await syncWrite(db, userId, async (tx) => {
               const existing = await findByGatewayId(
                 tx,
                 userId,
@@ -708,19 +800,7 @@ const BeaconPlugin = extendSchema({
             });
             if (outcome === "missing") return false;
             if (outcome === "already") return true;
-
-            events
-              .emit({
-                type: "beacon.memory.deleted",
-                data: {
-                  userId,
-                  memoryId: outcome.id,
-                  gatewayMemoryId: outcome.gatewayMemoryId,
-                },
-                subject: userId,
-              })
-              .catch((err) => console.warn("[beacon] Event emit failed", err));
-
+            emitDeleted(userId, outcome);
             return true;
           },
         ),
@@ -746,7 +826,7 @@ const BeaconPlugin = extendSchema({
           }) => {
             if (!observer) throw new Error("Unauthorized");
             const userId = observer.id;
-            const result = await db.transaction(async (tx) => {
+            const result = await syncWrite(db, userId, async (tx) => {
               // By any id a gateway knows it by; a tombstone is not found
               const existing = await findByGatewayId(
                 tx,
