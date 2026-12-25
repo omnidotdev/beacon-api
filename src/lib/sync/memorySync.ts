@@ -1,5 +1,5 @@
 /**
- * Rules for merging memories pushed by gateways, and the cursor
+ * Rules for applying memories pushed by gateways, and the cursor
  * `memoriesSince` pages with. Kept free of the database so they can be
  * tested on their own.
  */
@@ -31,13 +31,13 @@ interface IncomingState {
 
 /**
  * Decide what a push does with `incoming`, given the memory already stored
- * for it, if any.
+ * under its id, if any.
  *
- * Deletes always win, and a deleted memory stays deleted for its id: no push
- * brings it back, however new, so a device that has not heard about a delete
- * cannot restore its old copy. Content learned again becomes a new memory
- * with a new id, which a tombstone never blocks because its hash is
- * `deleted:<id>`. The gateway keeps the same rule. Otherwise newer edits win.
+ * A memory is its id: nothing is matched or merged by content. Deletes
+ * always win, and a deleted memory stays deleted for its id: no push brings
+ * it back, however new, so a device that has not heard about a delete cannot
+ * restore its old copy. Content learned again becomes a new memory with a
+ * new id. The gateway keeps the same rule. Otherwise the newer edit wins.
  */
 export function decidePush(
   stored: StoredState | undefined,
@@ -92,9 +92,4 @@ export function parseCursor(since: string): SyncCursor | null {
 /** The cursor after the memory updated at `updatedAt` with id `id` */
 export function formatCursor(updatedAt: Date, id: string): string {
   return `${updatedAt.toISOString()}|${id}`;
-}
-
-/** The content hash a tombstone gets: unique per row, derived from nothing */
-export function tombstoneHash(memoryId: string): string {
-  return `deleted:${memoryId}`;
 }

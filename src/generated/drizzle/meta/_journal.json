@@ -33,22 +33,8 @@
     {
       "idx": 4,
       "version": "7",
-      "when": 1798151863985,
-      "tag": "0004_curved_killmonger",
-      "breakpoints": true
-    },
-    {
-      "idx": 5,
-      "version": "7",
-      "when": 1798153910975,
-      "tag": "0005_gorgeous_skullbuster",
-      "breakpoints": true
-    },
-    {
-      "idx": 6,
-      "version": "7",
-      "when": 1798168828461,
-      "tag": "0006_brief_morlocks",
+      "when": 1798172783588,
+      "tag": "0004_puzzling_sunfire",
       "breakpoints": true
     }
   ]

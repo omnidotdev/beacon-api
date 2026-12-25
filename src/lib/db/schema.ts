@@ -37,15 +37,18 @@ export const memories = pgTable(
   "memories",
   {
     id: uuid("id").primaryKey().defaultRandom(),
-    // Gateway-assigned memory ID (mem_<uuid>), used for cross-device dedup
+    // Gateway-assigned memory ID (mem_<uuid>). With the user, the memory's
+    // identity in sync: memories are never matched or merged by content, so
+    // two devices that learn the same fact keep two memories
     gatewayMemoryId: text("gateway_memory_id").notNull(),
     userId: uuid("user_id")
       .references(() => users.id, { onDelete: "cascade" })
       .notNull(),
     category: text("category").notNull(),
     content: text("content").notNull(),
-    // SHA-256 of content, for dedup
-    contentHash: text("content_hash").notNull(),
+    // SHA-256 of content, for read-time dedup. Null on a tombstone, which
+    // keeps nothing derived from the memory's content
+    contentHash: text("content_hash"),
     tags: text("tags").notNull().default("[]"),
     pinned: boolean("pinned").notNull().default(false),
     accessCount: integer("access_count").notNull().default(0),
@@ -71,7 +74,6 @@ export const memories = pgTable(
       .notNull(),
   },
   (table) => [
-    unique("memories_user_content_hash").on(table.userId, table.contentHash),
     unique("memories_user_gateway_memory_id").on(
       table.userId,
       table.gatewayMemoryId,
@@ -81,37 +83,6 @@ export const memories = pgTable(
       table.changedAt,
       table.id,
     ),
-  ],
-);
-
-/**
- * Other gateway ids a memory is known by. When a second device pushes the
- * same content under its own id, the push merges into the first device's
- * memory and records the second id here, so a delete sent by either id finds
- * the memory
- */
-export const memoryAlias = pgTable(
-  "memory_alias",
-  {
-    id: uuid("id").primaryKey().defaultRandom(),
-    memoryId: uuid("memory_id")
-      .references(() => memories.id, { onDelete: "cascade" })
-      .notNull(),
-    userId: uuid("user_id")
-      .references(() => users.id, { onDelete: "cascade" })
-      .notNull(),
-    gatewayMemoryId: text("gateway_memory_id").notNull(),
-    createdAt: timestamp("created_at", { withTimezone: true })
-      .defaultNow()
-      .notNull(),
-  },
-  (table) => [
-    unique("memory_alias_user_gateway_memory_id").on(
-      table.userId,
-      table.gatewayMemoryId,
-    ),
-    // An edit that merges a memory into another moves its aliases by it
-    index("memory_alias_memory_id").on(table.memoryId),
   ],
 );
 

@@ -2,4 +2,4 @@
 "@omnidotdev/beacon-api": patch
 ---
 
-Deleting a synced memory now removes its content and keeps it deleted on every device, including when another device learned the same memory. A push now reports the id each memory is kept under and takes at most 200 memories, and memory sync pages reliably through many changes at once, even from a device whose clock is off.
+Deleted memories now stay deleted on every device and keep none of their content, deleting a memory removes every copy your devices learned, and deleting your Omni account now deletes the memories and settings Beacon keeps for it. Memory sync also pages reliably through many changes at once, even from a device whose clock is off, and takes at most 200 memories a push.

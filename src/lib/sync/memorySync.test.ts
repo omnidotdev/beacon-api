@@ -5,7 +5,6 @@ import {
   formatCursor,
   parseCursor,
   parseTimestamp,
-  tombstoneHash,
 } from "./memorySync";
 
 const at = (iso: string) => new Date(iso);
@@ -109,9 +108,4 @@ describe("cursors", () => {
     expect(parseCursor("2026-12-24T10:00:00Z|not-an-id")).toBeNull();
     expect(parseCursor(`2026-12-24T10:00:00Z|${id}|more`)).toBeNull();
   });
-});
-
-test("tombstone hashes are unique per memory and carry no content", () => {
-  expect(tombstoneHash("a")).not.toBe(tombstoneHash("b"));
-  expect(tombstoneHash("a")).toBe("deleted:a");
 });

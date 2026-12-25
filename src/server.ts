@@ -9,8 +9,10 @@ import { makeSchema } from "postgraphile";
 
 import { env, validateEnv } from "./lib/config/env";
 import graphilePreset from "./lib/config/graphile.config";
+import { db } from "./lib/db";
 import { createContext } from "./lib/graphql/context";
 import queryLimitsPlugin from "./lib/graphql/plugins/queryLimits.plugin";
+import { createIdpWebhook } from "./lib/idp/idpWebhook";
 import { globalRateLimit } from "./lib/rateLimit/clientKey";
 
 // Build the GraphQL schema database-first from Postgres at boot (custom plans
@@ -30,6 +32,10 @@ const isProd = env.nodeEnv === "production";
 // Validate environment on startup
 if (isProd) {
   validateEnv();
+}
+
+if (!env.idpWebhookSecret) {
+  console.warn("IDP_WEBHOOK_SECRET not set, account deletion webhook disabled");
 }
 
 // Register event schemas with Vortex
@@ -114,6 +120,8 @@ const app = new Elysia()
     timestamp: new Date().toISOString(),
     commit,
   }))
+  // Account deletion from Gatekeeper, delivered by Vortex
+  .use(createIdpWebhook({ db, secret: env.idpWebhookSecret }))
   .get("/ready", async () => {
     // TODO: Check database connection
     return { status: "ready", timestamp: new Date().toISOString() };

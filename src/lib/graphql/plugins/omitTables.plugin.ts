@@ -18,7 +18,6 @@ const OmitTablesPlugin = makeJSONPgSmartTagsPlugin({
       users: { tags: { behavior: "-*" } },
       user_preferences: { tags: { behavior: "-*" } },
       memories: { tags: { behavior: "-*" } },
-      memory_alias: { tags: { behavior: "-*" } },
       sync_cursors: { tags: { behavior: "-*" } },
     },
   },

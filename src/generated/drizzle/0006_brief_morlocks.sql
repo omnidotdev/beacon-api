@@ -1,2 +1,0 @@
-ALTER TABLE "memories" ALTER COLUMN "changed_at" SET DEFAULT date_trunc('milliseconds', now());--> statement-breakpoint
-CREATE INDEX "memory_alias_memory_id" ON "memory_alias" USING btree ("memory_id");
