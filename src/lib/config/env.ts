@@ -11,6 +11,7 @@ const {
   GATEWAY_SECRET,
   VORTEX_API_URL,
   VORTEX_API_KEY,
+  IDP_WEBHOOK_SECRET,
 } = process.env;
 
 export const env = {
@@ -35,6 +36,10 @@ export const env = {
   // Vortex (event streaming)
   vortexApiUrl: VORTEX_API_URL,
   vortexApiKey: VORTEX_API_KEY,
+
+  // Signs Gatekeeper's account deletions, delivered by Vortex to
+  // POST /webhooks/idp
+  idpWebhookSecret: IDP_WEBHOOK_SECRET,
 } as const;
 
 export function validateEnv() {

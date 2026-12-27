@@ -4,15 +4,18 @@ import { yoga } from "@elysiajs/graphql-yoga";
 import { useDisableIntrospection } from "@graphql-yoga/plugin-disable-introspection";
 import { registerSchemas } from "@omnidotdev/providers/events";
 import { Elysia } from "elysia";
-import { rateLimit } from "elysia-rate-limit";
 import { useGrafast } from "grafast/envelop";
 import { makeSchema } from "postgraphile";
 
 import { env, validateEnv } from "./lib/config/env";
 import graphilePreset from "./lib/config/graphile.config";
+import { db } from "./lib/db";
 import { createContext } from "./lib/graphql/context";
 import queryLimitsPlugin from "./lib/graphql/plugins/queryLimits.plugin";
-import { safeYogaLogger } from "./lib/graphql/safeYogaLogger";
+import { createIdpWebhook } from "./lib/idp/idpWebhook";
+import describeError from "./lib/logging/describeError";
+import safeYogaLogger from "./lib/logging/safeYogaLogger";
+import { globalRateLimit } from "./lib/rateLimit/clientKey";
 
 // Build the GraphQL schema database-first from Postgres at boot (custom plans
 // in BeaconPlugin close over runtime singletons, so makeSchema, not export)
@@ -31,6 +34,10 @@ const isProd = env.nodeEnv === "production";
 // Validate environment on startup
 if (isProd) {
   validateEnv();
+}
+
+if (!env.idpWebhookSecret) {
+  console.warn("IDP_WEBHOOK_SECRET not set, account deletion webhook disabled");
 }
 
 // Register event schemas with Vortex
@@ -87,7 +94,7 @@ if (env.vortexApiUrl && env.vortexApiKey) {
       description: "Memory updated",
     },
   ]).catch((err) => {
-    console.warn("[Events] Schema registration failed:", err);
+    console.warn("[Events] Schema registration failed:", describeError(err));
   });
 }
 
@@ -109,17 +116,14 @@ const app = new Elysia()
     }),
   )
   // Rate limiting
-  .use(
-    rateLimit({
-      max: 100,
-      duration: 60_000,
-    }),
-  )
+  .use(globalRateLimit())
   .get("/health", () => ({
     status: "ok",
     timestamp: new Date().toISOString(),
     commit,
   }))
+  // Account deletion from Gatekeeper, delivered by Vortex
+  .use(createIdpWebhook({ db, secret: env.idpWebhookSecret }))
   .get("/ready", async () => {
     // TODO: Check database connection
     return { status: "ready", timestamp: new Date().toISOString() };
@@ -131,8 +135,7 @@ const app = new Elysia()
       context: ({ request }: { request: Request }) => createContext(request),
       graphiql: !isProd,
       landingPage: false,
-      // Logs what it masks by its safe summary, never a failed query's
-      // parameters (see safeYogaLogger.ts)
+      // without the messages of the errors it masks
       logging: safeYogaLogger,
       plugins: [
         // Disable GraphQL introspection in production

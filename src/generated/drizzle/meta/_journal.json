@@ -29,6 +29,13 @@
       "when": 1794614585755,
       "tag": "0003_aromatic_mercury",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1798175353253,
+      "tag": "0004_white_stardust",
+      "breakpoints": true
     }
   ]
 }
