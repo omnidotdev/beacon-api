@@ -2,6 +2,7 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 
 import { Elysia } from "elysia";
 import type { db as appDb } from "../db";
+import describeError from "../logging/describeError";
 import { deleteAccount } from "./deletedIdentity";
 
 type Db = typeof appDb;
@@ -75,7 +76,7 @@ export const createIdpWebhook = ({ db, secret, timeoutMs }: IdpWebhookDeps) =>
       } catch (err) {
         console.error(
           `[IDP Webhook] user.deleted for ${userId} failed, Vortex will retry`,
-          err instanceof Error ? err.message : err,
+          describeError(err),
         );
         return status(500, { error: "Internal Server Error" });
       }

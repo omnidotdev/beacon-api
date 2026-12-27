@@ -13,6 +13,8 @@ import { db } from "./lib/db";
 import { createContext } from "./lib/graphql/context";
 import queryLimitsPlugin from "./lib/graphql/plugins/queryLimits.plugin";
 import { createIdpWebhook } from "./lib/idp/idpWebhook";
+import describeError from "./lib/logging/describeError";
+import safeYogaLogger from "./lib/logging/safeYogaLogger";
 import { globalRateLimit } from "./lib/rateLimit/clientKey";
 
 // Build the GraphQL schema database-first from Postgres at boot (custom plans
@@ -92,7 +94,7 @@ if (env.vortexApiUrl && env.vortexApiKey) {
       description: "Memory updated",
     },
   ]).catch((err) => {
-    console.warn("[Events] Schema registration failed:", err);
+    console.warn("[Events] Schema registration failed:", describeError(err));
   });
 }
 
@@ -133,6 +135,8 @@ const app = new Elysia()
       context: ({ request }: { request: Request }) => createContext(request),
       graphiql: !isProd,
       landingPage: false,
+      // without the messages of the errors it masks
+      logging: safeYogaLogger,
       plugins: [
         // Disable GraphQL introspection in production
         isProd && useDisableIntrospection(),

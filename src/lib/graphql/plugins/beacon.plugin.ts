@@ -4,6 +4,7 @@ import { context, lambda, object } from "postgraphile/grafast";
 import { extendSchema, gql } from "postgraphile/utils";
 import { computeContentHash } from "../../crypto/hash";
 import { type Memory, memories, syncCursors, userPreferences } from "../../db";
+import describeError from "../../logging/describeError";
 import { events } from "../../providers";
 import {
   decidePush,
@@ -73,7 +74,9 @@ const emitDeleted = (userId: string, memory: Deleted) => {
       },
       subject: userId,
     })
-    .catch((err) => console.warn("[beacon] Event emit failed", err));
+    .catch((err) =>
+      console.warn("[beacon] Event emit failed", describeError(err)),
+    );
 };
 
 /**
@@ -441,7 +444,9 @@ const BeaconPlugin = extendSchema({
                 data: { userId, ...input },
                 subject: userId,
               })
-              .catch((err) => console.warn("[beacon] Event emit failed", err));
+              .catch((err) =>
+                console.warn("[beacon] Event emit failed", describeError(err)),
+              );
 
             return result;
           },
@@ -609,7 +614,9 @@ const BeaconPlugin = extendSchema({
                 data: { userId, pushed, updated, duplicates },
                 subject: userId,
               })
-              .catch((err) => console.warn("[beacon] Event emit failed", err));
+              .catch((err) =>
+                console.warn("[beacon] Event emit failed", describeError(err)),
+              );
 
             return { pushed, updated, duplicates };
           },
@@ -732,7 +739,9 @@ const BeaconPlugin = extendSchema({
                 },
                 subject: userId,
               })
-              .catch((err) => console.warn("[beacon] Event emit failed", err));
+              .catch((err) =>
+                console.warn("[beacon] Event emit failed", describeError(err)),
+              );
 
             return result;
           },
